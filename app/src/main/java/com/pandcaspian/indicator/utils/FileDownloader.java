@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
@@ -33,6 +34,8 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 	// private static final int TIMEOUT = 1000;
 
 	private final MainActivity context;
+	private final DeviceSession session;
+	private int status;
 	private PowerManager.WakeLock mWakeLock;
 
 	public OnFileInfoReceived onFileInfoReceived;
@@ -53,6 +56,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 	 */
 	public FileDownloader(MainActivity context, String fileUrl, File targetFile) {
 		this.context = context;
+		this.session = context.deviceSession();
 		this.fileUrl = fileUrl;
 		this.mTargetFile = targetFile;
 	}
@@ -82,13 +86,12 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 		try {
 			URL url = new URL(fileUrl);
 
-			// Proxy proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("192.168.1.30", 8888));
-			urlConnection = (HttpURLConnection) url.openConnection(/*proxy*/);
+			if (session == null || session != context.deviceSession()) return "Download cancelled";
+			urlConnection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+			session.authorize(urlConnection);
 
 			urlConnection.setConnectTimeout(10000);
 			urlConnection.setReadTimeout(5000);
-
-			urlConnection.setInstanceFollowRedirects(true);
 
 			urlConnection.setRequestMethod("GET");
 
@@ -111,15 +114,15 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 			urlConnection.connect();
 
 			// expect HTTP 200 OK, so we don't mistakenly save error report instead of the file
-			if (urlConnection.getResponseCode() != HttpURLConnection.HTTP_OK)
-				return "Server returned HTTP " + urlConnection.getResponseCode() + " " + urlConnection.getResponseMessage();
+			status = urlConnection.getResponseCode();
+			if (status != HttpURLConnection.HTTP_OK) return "Server returned HTTP " + status;
 
 			final String contentDisposition = urlConnection.getHeaderField("Content-Disposition");
 
 			String fileName = URLUtil.guessFileName(String.valueOf(url), contentDisposition, null);
 
 			// try to get file name from content disposition
-			if (!contentDisposition.isEmpty()) {
+			if (contentDisposition != null && !contentDisposition.isEmpty()) {
 				String extracted = contentDisposition.replaceFirst("(?i)^.*filename=\"?([^\"]+)\"?.*$", "$1");
 				if (!extracted.isEmpty() && !extracted.equals(contentDisposition)) {
 					fileName = extracted;
@@ -135,7 +138,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 			// get the file date from the last modified header
 			final String lastModified = urlConnection.getHeaderField("Last-Modified");
 
-			if (!lastModified.isEmpty()) {
+			if (lastModified != null && !lastModified.isEmpty()) {
 				Date lastModifiedDate = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.ENGLISH).parse(lastModified);
 			}
 
@@ -151,6 +154,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 			input = new BufferedInputStream(urlConnection.getInputStream(), 1024);
 
 			// output stream to write file
+			if (session != context.deviceSession()) return "Download cancelled";
 			output = new FileOutputStream(mTargetFile, false); // false = overwrite, true = append
 
 			// FileChannel ch = ((FileOutputStream) output).getChannel();
@@ -163,7 +167,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 
 			while (true) {
 				// check if cancelled requested
-				if (isCancelled() || isCancelled) {
+				if (isCancelled() || isCancelled || session != context.deviceSession()) {
 					isCancelled = true;
 					return "Download cancelled";
 				}
@@ -250,6 +254,8 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 		if (onCompleted != null)
 			onCompleted.onCompleted(this);
 
+		if (context.isDestroyed() || context.isFinishing() || session != context.deviceSession()) return;
+		if (context.handleHttpErrorCode(status)) return;
 		if (result != null) {
 			Log.e("FileDownloader", result);
 			Toast.makeText(context, String.format("Download error: %s", result), Toast.LENGTH_LONG).show();

@@ -95,7 +95,11 @@
     <string name="str_failure_to_perform_http_request">Failure to perform HTTP request!</string>
     <string name="str_title_change_user">Change User</string>
     <string name="str_title_login">Login to device</string>
-    <string name="str_enter_password">Please enter password:</string>
+    <string name="str_enter_password">Enter the password for %1$s. Use a trusted network because this connection is unencrypted.</string>
+    <string name="str_login_format">Use 1 to 15 printable ASCII characters.</string>
+    <string name="str_login_rejected">The controller rejected the password.</string>
+    <string name="str_login_throttled">Too many attempts. Wait a minute before trying again.</string>
+    <string name="str_session_ended">The controller session ended. Sign in to reconnect.</string>
     <string name="str_title_cancel_login">Cancel login?</string>
     <string name="str_cancel_login">Do you want to cancel login?\n\nThe entered password will be discarded.</string>
     <string name="str_title_cancel_download">Cancel Download?</string>
