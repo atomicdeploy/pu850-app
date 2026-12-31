@@ -53,13 +53,10 @@ public class HttpRequest extends AsyncTask<String, Integer, String> {
 			cancel(true);
 			return;
 		}
-		if (!inBackground && (context.isPerformingRequest || (context.lastReadStatus == 1 && session != null))) {
-			if (context.lastReadStatus != 1) {
-				context.makeToast(context, R.string.str_another_request_already_performing,
-						R.drawable.ic_icon_wait, Toast.LENGTH_LONG).show();
-			} else {
-				context.displayResult(context.getString(R.string.str_operation_not_permitted));
-			}
+		// Busy is a device state. Status reads must be able to detect recovery.
+		if (!inBackground && context.isPerformingRequest) {
+			context.makeToast(context, R.string.str_another_request_already_performing,
+					R.drawable.ic_icon_wait, Toast.LENGTH_LONG).show();
 			cancel(true);
 			return;
 		}
@@ -90,20 +87,21 @@ public class HttpRequest extends AsyncTask<String, Integer, String> {
 
 			// The separate Internet clock check must never receive the PU bearer.
 			boolean clock = "HEAD".equals(method) && "https://www.gstatic.com/".equals(params[0]);
-			connection = (HttpURLConnection) (clock ? url.openConnection() : url.openConnection(Proxy.NO_PROXY));
+			if (clock) {
+				connection = (HttpURLConnection) url.openConnection();
+			} else if (session != null) {
+				connection = session.openAuthorized(url);
+			} else if (method.equals("GET") && ("/pu".equals(path) || "/lang".equals(path))) {
+				connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+			} else {
+				status = 401;
+				return null;
+			}
 			connection.setConnectTimeout(10000);
 			connection.setReadTimeout(10000);
 			connection.setInstanceFollowRedirects(false);
 			connection.setUseCaches(false);
 			connection.setRequestMethod(method);
-			if (!clock) {
-				if (session != null) {
-					session.authorize(connection);
-				} else if (!method.equals("GET") || !("/pu".equals(path) || "/lang".equals(path))) {
-					status = 401;
-					return null;
-				}
-			}
 			if (isCancelled() || !current()) return null;
 			status = connection.getResponseCode();
 			if (clock) {

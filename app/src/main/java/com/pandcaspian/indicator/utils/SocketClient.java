@@ -1,6 +1,7 @@
 package com.pandcaspian.indicator.utils;
 
 import android.app.ProgressDialog;
+import android.net.Network;
 import android.content.DialogInterface;
 import android.view.ContextThemeWrapper;
 
@@ -17,10 +18,12 @@ public class SocketClient extends WebSocketClient {
 	private final DeviceSession session;
 	private final ProgressDialog progressDialog;
 
-	public SocketClient(URI serverURI, MainActivity context, DeviceSession session) {
+	public SocketClient(URI serverURI, MainActivity context, DeviceSession session, Network network) {
 		super(serverURI);
 		this.ctx = context;
 		this.session = session;
+		setSocketFactory(network.getSocketFactory());
+		setDnsResolver(uri -> network.getByName(uri.getHost()));
 		addHeader("Authorization", session.socketAuthorization(serverURI));
 		setConnectionLostTimeout(10);
 

@@ -110,7 +110,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -145,6 +147,12 @@ public class MainActivity extends AppCompatActivity {
 	private boolean authenticating;
 	private boolean promptWhenReady = true;
 	private ConnectivityManager.NetworkCallback networkCallback;
+	private Network sessionNetwork;
+
+	private Network activeNetwork() {
+		ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+		return manager.getActiveNetwork();
+	}
 
 	public DeviceSession deviceSession() {
 		return session;
@@ -1781,7 +1789,12 @@ public class MainActivity extends AppCompatActivity {
 			@Override
 			public void onAvailable(Network network) {
 				runOnUiThread(() -> {
-					if (isFinishing() || isDestroyed() || authenticating || (session == null && !promptWhenReady)) return;
+					if (isFinishing() || isDestroyed() || !network.equals(activeNetwork())) return;
+					if (sessionNetwork != null && !network.equals(sessionNetwork)) {
+						disconnectDevice(false);
+						return;
+					}
+					if (authenticating || (session == null && !promptWhenReady)) return;
 					checkAvailInBackground = true;
 					checkAddressServer(false);
 				});
@@ -1790,7 +1803,7 @@ public class MainActivity extends AppCompatActivity {
 			@Override
 			public void onLost(Network network) {
 				runOnUiThread(() -> {
-					if (isFinishing() || isDestroyed() || (session == null && !authenticating)) return;
+					if (isFinishing() || isDestroyed() || !network.equals(sessionNetwork)) return;
 					// The same private address on the next network can be a different device.
 					disconnectDevice(false);
 				});
@@ -2162,16 +2175,12 @@ public class MainActivity extends AppCompatActivity {
 
 						String sUrl = String.format("http://%s/pu", serverAddress);
 						new HttpRequest(MainActivity.this).execute(sUrl, "GET");
-
-						isPerformingRequest = true;
 					}
 					else {
 						isPuRead = false;
 
 						String sUrl = String.format("http://%s/datetime/get", serverAddress);
 						new HttpRequest(MainActivity.this).execute(sUrl, "GET");
-
-						isPerformingRequest = true;
 					}
 
 					textViewMessage.setAlpha(0.6f);
@@ -2377,7 +2386,8 @@ public class MainActivity extends AppCompatActivity {
 
 	private void initProgressDialog() {
 
-		if (lastReadStatus == 1) {
+		if (session == null || !isPuRead || mSocket == null || !mSocket.isOpen() ||
+				IsExecutable_PU != 1 || lastReadStatus != 0 || isPerformingRequest) {
 			displayResult(getString(R.string.str_operation_not_permitted));
 			return;
 		}
@@ -2394,6 +2404,8 @@ public class MainActivity extends AppCompatActivity {
 				// setListeners(notificationLayout);
 
 				// Create an instance of FileDownloader
+				final DeviceSession requester = session;
+				final int notificationId = View.generateViewId();
 				final FileDownloader downloadTask = new FileDownloader(MainActivity.this, String.format("http://%s/file/download?filename=fil/%s", serverAddress, fileName), outputFile);
 
 				NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2419,7 +2431,7 @@ public class MainActivity extends AppCompatActivity {
 				notificationBuilder.setProgress(100, 0, true);
 
 				Notification notification = notificationBuilder.build();
-				notificationManager.notify(/*notificationID*/ 1, notification);
+				notificationManager.notify(notificationId, notification);
 				notificationBuilder.setPriority(Notification.PRIORITY_DEFAULT);
 
 				notificationBuilder.setSilent(true);
@@ -2613,7 +2625,7 @@ public class MainActivity extends AppCompatActivity {
 						progressBar.setMax((int) fileSize);
 						notificationBuilder.setProgress(100, 0, false).setContentInfo(0 + "%");
 						notificationBuilder.setContentText(fileName).setOngoing(true);
-						notificationManager.notify(/*NOTIFICATION_ID*/1, notificationBuilder.build());
+						notificationManager.notify(notificationId, notificationBuilder.build());
 					}
 				};
 
@@ -2636,7 +2648,7 @@ public class MainActivity extends AppCompatActivity {
 						if (percentage != mLastClickTime[1])
 						{
 							mLastClickTime[1] = percentage;
-							notificationManager.notify(/*NOTIFICATION_ID*/1, notificationBuilder.build());
+							notificationManager.notify(notificationId, notificationBuilder.build());
 						}
 
 						runOnUiThread(new Runnable() {
@@ -2661,17 +2673,17 @@ public class MainActivity extends AppCompatActivity {
 						progressDialog.dismiss();
 
 						// cancel notification
-						notificationManager.cancel(/*NOTIFICATION_ID*/1);
+						notificationManager.cancel(notificationId);
+						if (isFinishing() || isDestroyed() || requester != session) return;
+						onFileReceiveStop();
 
 						if (downloadTask.isCancelled())
 						{
-							onFileReceiveStop();
-
 							notificationBuilder.setContentText("Download cancelled").setSubText(null)
 									.setOngoing(false)
 									// Removes the progress bar
 									.setProgress(0,0,false);
-							notificationManager.notify(/*NOTIFICATION_ID*/1, notificationBuilder.build());
+							notificationManager.notify(notificationId, notificationBuilder.build());
 
 							Toast toast = makeToast(MainActivity.this, "Download cancelled", R.drawable.ic_icon_warning, Toast.LENGTH_SHORT);
 							toast.show();
@@ -2686,7 +2698,7 @@ public class MainActivity extends AppCompatActivity {
 								.setOngoing(false)
 								// Removes the progress bar
 								.setProgress(0,0,false);
-						notificationManager.notify(/*id*/ 1, notificationBuilder.build());
+						notificationManager.notify(notificationId, notificationBuilder.build());
 
 						Toast toast = makeToast(MainActivity.this, "Download completed", R.drawable.ic_icon_information, Toast.LENGTH_SHORT);
 						toast.show();
@@ -2694,7 +2706,8 @@ public class MainActivity extends AppCompatActivity {
 				};
 
 				// Start the download
-				downloadTask.execute("parameters passed here");
+				isPerformingRequest = true;
+				downloadTask.execute();
 
 				/*
 				new Thread(new Runnable() {
@@ -3886,6 +3899,7 @@ public class MainActivity extends AppCompatActivity {
 		++connectionGeneration;
 		DeviceSession old = session;
 		session = null;
+		sessionNetwork = null;
 		promptWhenReady = false;
 		authenticating = false;
 		checkAvailInBackground = false;
@@ -3928,6 +3942,15 @@ public class MainActivity extends AppCompatActivity {
 	private void doLogin(String password) {
 		if (authenticating || !DeviceSession.validAddress(serverAddress)) return;
 		disconnectDevice();
+		final Network network = activeNetwork();
+		if (network == null) {
+			displayResult(getString(R.string.str_connection_error));
+			return;
+		}
+		// Pin even queued logout requests to the network that issued the bearer.
+		final DeviceSession.Transport transport = url ->
+				(HttpURLConnection) network.openConnection(url, Proxy.NO_PROXY);
+		sessionNetwork = network;
 		authenticating = true;
 		final String address = serverAddress;
 		final long generation = connectionGeneration;
@@ -3939,12 +3962,12 @@ public class MainActivity extends AppCompatActivity {
 			DeviceSession accepted = null;
 			int failure = 0;
 			try {
-				JSONObject response = new JSONObject(DeviceSession.login(address, password));
+				JSONObject response = new JSONObject(DeviceSession.login(transport, address, password));
 				Object level = response.get("accessLevel");
 				Object executable = response.get("executable");
 				Object token = response.get("token");
 				if (level instanceof Integer && executable instanceof Boolean && token instanceof String) {
-					accepted = new DeviceSession(address, (String) token, (Integer) level, (Boolean) executable);
+					accepted = new DeviceSession(transport, address, (String) token, (Integer) level, (Boolean) executable);
 				}
 			} catch (DeviceSession.Rejected rejection) {
 				failure = rejection.status;
@@ -3958,8 +3981,13 @@ public class MainActivity extends AppCompatActivity {
 					if (result != null) AsyncTask.execute(result::logout);
 					return;
 				}
+				if (!network.equals(activeNetwork())) {
+					disconnectDevice(false);
+					return;
+				}
 				authenticating = false;
 				if (result == null) {
+					sessionNetwork = null;
 					int message = R.string.str_connection_error;
 					switch (status) {
 						case 400: message = R.string.str_login_format; break;
@@ -3983,6 +4011,7 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	private void getReceipt() {
+		final DeviceSession requester = session;
 
 		AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this, R.style.AlertDialogStyle);
 		builder.setIcon(R.drawable.ic_icon_information);
@@ -4181,7 +4210,8 @@ public class MainActivity extends AppCompatActivity {
 						if (num <= 0 || num > max_rcpt_size)
 							throw new NumberFormatException(getString(R.string.str_invalid_number_specified));
 
-						if (serverAddress == null || serverAddress.isBlank())
+						if (requester != session || !IsExecutable(R.id.buttonReceipt) ||
+								serverAddress == null || serverAddress.isBlank() || lastReadStatus != 0)
 							return;
 
 						PrintPaperInfo[1] = num;
@@ -4316,20 +4346,12 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	private void getReport() {
+		Arrays.fill(PrintPaperInfo, -1);
+		pickReportDate(session, null);
+	}
 
-		if (PrintPaperInfo[0] != 2 || PrintPaperInfo[1] != 1)
-			PrintPaperInfo[1] = -1;
-
-		String whatType = "";
-
-		switch (PrintPaperInfo[1]) {
-			case -1:
-				whatType = getString(R.string.str_start_date);
-				break;
-			case 1:
-				whatType = getString(R.string.str_end_date);
-				break;
-		}
+	private void pickReportDate(DeviceSession requester, int[] start) {
+		String whatType = getString(start == null ? R.string.str_start_date : R.string.str_end_date);
 
 		if (!whatType.isBlank()) {
 			String msg = String.format(getString(R.string.str_enter_item), whatType.trim());
@@ -4361,59 +4383,31 @@ public class MainActivity extends AppCompatActivity {
 				.setListener(new PersianPickerListener() {
 					@Override
 					public void onDateSelected(@NotNull PersianPickerDate persianPickerDate) {
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getTimestamp()); //675930448000
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getGregorianDate()); //Mon Jun 03 10:57:28 GMT+04:30 1991
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getPersianLongDate()); // دوشنبه 13 خرداد 1370
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getPersianMonthName()); //خرداد
-						// Log.d(TAG, "onDateSelected: " + PersianCalendarUtils.isPersianLeapYear(persianPickerDate.getPersianYear())); //true
-						// Toast.makeText(getApplicationContext(), persianPickerDate.getPersianYear() + "/" + persianPickerDate.getPersianMonth() + "/" + persianPickerDate.getPersianDay(), Toast.LENGTH_SHORT).show();
-						// toast.cancel();
-
-						PrintPaperInfo[0] = 2;
-
-						switch (PrintPaperInfo[1]) {
-							case -1:
-								PrintPaperInfo[1] = 1;
-								fromDate[0] = persianPickerDate.getPersianYear();
-								fromDate[1] = persianPickerDate.getPersianMonth();
-								fromDate[2] = persianPickerDate.getPersianDay();
-								getReport();
-								break;
-
-							case 1:
-								PrintPaperInfo[1] = -1;
-								toDate[0] = persianPickerDate.getPersianYear();
-								toDate[1] = persianPickerDate.getPersianMonth();
-								toDate[2] = persianPickerDate.getPersianDay();
-
-								String sUrl = String.format(
-										"http://%s/report?fromYear=%s&fromMonth=%s&fromDay=%s&toYear=%s&toMonth=%s&toDay=%s",
-										serverAddress, fromDate[0], fromDate[1], fromDate[2], toDate[0], toDate[1],
-										toDate[2]);
-								HttpRequest request = new HttpRequest(MainActivity.this);
-								request.collectAsBulk = true;
-								request.showProgress = true;
-								request.execute(sUrl, "POST");
-								break;
-
-							default:
-								PrintPaperInfo[1] = -1;
+						if (requester != session || !IsExecutable(R.id.buttonReport) ||
+								lastReadStatus != 0 || isPerformingRequest || isFinishing() || isDestroyed()) return;
+						int[] date = {persianPickerDate.getPersianYear(), persianPickerDate.getPersianMonth(),
+								persianPickerDate.getPersianDay()};
+						if (start == null) {
+							pickReportDate(requester, date);
+							return;
 						}
-
+						System.arraycopy(start, 0, fromDate, 0, 3);
+						System.arraycopy(date, 0, toDate, 0, 3);
+						String url = String.format(Locale.ROOT,
+								"http://%s/report?fromYear=%d&fromMonth=%d&fromDay=%d&toYear=%d&toMonth=%d&toDay=%d",
+								serverAddress, start[0], start[1], start[2], date[0], date[1], date[2]);
+						HttpRequest request = new HttpRequest(MainActivity.this);
+						request.collectAsBulk = true;
+						request.showProgress = true;
+						request.execute(url, "POST");
 					}
 
 					@Override
 					public void onDismissed() {
-						PrintPaperInfo[0] = -1;
-						PrintPaperInfo[1] = -1;
+						// The first picker may be dismissed after its successor opens.
 					}
-
 				});
-
 		picker.show();
-
-		PrintPaperInfo[0] = -1;
-
 	}
 
 	private boolean isWsConnecting = false;
@@ -4433,7 +4427,7 @@ public class MainActivity extends AppCompatActivity {
 		if (session == null || isWsConnecting || (mSocket != null && mSocket.isOpen())) return;
 		try {
 			URI uri = URI.create("ws://" + serverAddress + "/ws");
-			mSocket = new SocketClient(uri, this, session);
+			mSocket = new SocketClient(uri, this, session, sessionNetwork);
 			isWsConnecting = true;
 			setTextViewMessage(R.string.str_connecting_to_device);
 			mSocket.connect();
@@ -4712,9 +4706,6 @@ public class MainActivity extends AppCompatActivity {
 
 					final TextView textViewSerialNumber = findViewById(R.id.textViewSerialNumber);
 
-					if (lastReadStatus == 1 && isPerformingRequest && result.equalsIgnoreCase("status:0"))
-						isPerformingRequest = false;
-
 					if (!isPerformingRequest && lastReadStatus == 0 && result.equalsIgnoreCase("status:0"))
 						return;
 
@@ -4735,8 +4726,6 @@ public class MainActivity extends AppCompatActivity {
 							textViewSerialNumber.setTypeface(getTypeface(Typeface.DEFAULT, true), Typeface.BOLD);
 							isPuRead = false;
 						}
-
-						if (status == 1) isPerformingRequest = true;
 
 						lastReadStatus = status;
 					} catch (Exception e) {

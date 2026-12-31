@@ -49,6 +49,11 @@ public final class DeviceSessionTest {
 		AtomicInteger reply = new AtomicInteger(200);
 		AtomicInteger forwarded = new AtomicInteger();
 		AtomicInteger revoked = new AtomicInteger();
+		AtomicInteger routed = new AtomicInteger();
+		DeviceSession.Transport network = url -> {
+			routed.incrementAndGet();
+			return (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
+		};
 		server.createContext("/login", exchange -> {
 			String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.US_ASCII);
 			boolean valid = "POST".equals(exchange.getRequestMethod())
@@ -83,11 +88,11 @@ public final class DeviceSessionTest {
 		server.start();
 		try {
 			String input = " a+&=% ";
-			check(DeviceSession.login(address, input).equals(success));
+			check(DeviceSession.login(network, address, input).equals(success));
 			for (int status : new int[]{302, 400, 401, 403, 429, 503}) {
 				reply.set(status);
 				try {
-					DeviceSession.login(address, input);
+					DeviceSession.login(network, address, input);
 					throw new AssertionError("Login unexpectedly accepted");
 				} catch (DeviceSession.Rejected rejection) {
 					check(rejection.status == status);
@@ -95,23 +100,22 @@ public final class DeviceSessionTest {
 			}
 			reply.set(201);
 			try {
-				DeviceSession.login(address, input);
+				DeviceSession.login(network, address, input);
 				throw new AssertionError("Oversized response accepted");
 			} catch (IOException expectedFailure) {
 				check(!(expectedFailure instanceof DeviceSession.Rejected));
 			}
 			check(forwarded.get() == 0);
-			DeviceSession session = new DeviceSession(address, sample, 21, true);
-			rejected(() -> new DeviceSession(address, sample, 28, true));
-			rejected(() -> new DeviceSession(address, "z".repeat(32), 21, true));
+			DeviceSession session = new DeviceSession(network, address, sample, 21, true);
+			rejected(() -> new DeviceSession(network, address, sample, 28, true));
+			rejected(() -> new DeviceSession(network, address, "z".repeat(32), 21, true));
 			check(expected.equals(session.socketAuthorization(URI.create("ws://" + address + "/ws"))));
 			for (String url : new String[]{"ws://other.invalid/ws", "ws://" + address + "/ws?x",
 					"ws://" + address + "/ws2", "ws://user@" + address + "/ws"}) {
 				rejected(() -> session.socketAuthorization(URI.create(url)));
 			}
 			for (String path : new String[]{"/auth", "/username", "/power", "/receipt", "/report", "/file/download"}) {
-				HttpURLConnection connection = (HttpURLConnection) URI.create("http://" + address + path).toURL().openConnection();
-				session.authorize(connection);
+				HttpURLConnection connection = session.openAuthorized(URI.create("http://" + address + path).toURL());
 				check(!connection.getInstanceFollowRedirects() && !connection.getUseCaches());
 				check(connection.getResponseCode() == 204);
 				connection.disconnect();
@@ -122,8 +126,14 @@ public final class DeviceSessionTest {
 				rejected(() -> session.authorize(wrong));
 				check(wrong.getRequestProperty("Authorization") == null);
 			}
+			check(routed.get() == 14);
 			session.logout();
-			check(revoked.get() == 1);
+			check(revoked.get() == 1 && routed.get() == 15);
+			DeviceSession lost = new DeviceSession(url -> {
+				throw new IOException("Original network disappeared");
+			}, address, sample, 21, true);
+			lost.logout();
+			check(revoked.get() == 1); // No fallback through the new default route.
 			System.out.println("PU850 transport checks passed");
 		} finally {
 			server.stop(0);
