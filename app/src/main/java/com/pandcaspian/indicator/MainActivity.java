@@ -37,6 +37,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.Uri;
+import android.os.AsyncTask;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -94,11 +95,13 @@ import androidx.core.content.FileProvider;
 import androidx.core.content.res.ResourcesCompat;
 
 import com.google.android.material.bottomsheet.BottomSheetDialog;
+import com.pandcaspian.indicator.utils.DeviceSession;
 import com.pandcaspian.indicator.utils.FileDownloader;
 import com.pandcaspian.indicator.utils.HttpRequest;
 import com.pandcaspian.indicator.utils.SocketClient;
 
 import org.jetbrains.annotations.NotNull;
+import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -107,9 +110,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
-import java.net.ConnectException;
-import java.net.InetAddress;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -139,7 +142,25 @@ public class MainActivity extends AppCompatActivity {
 	long lastWsUpdate = 0, lastAvailCheck = 0;
 
 	private int accessLevel = 0;
-	private String currentPassword = "";
+	private volatile DeviceSession session;
+	private volatile long connectionGeneration;
+	private boolean authenticating;
+	private boolean promptWhenReady = true;
+	private ConnectivityManager.NetworkCallback networkCallback;
+	private Network sessionNetwork;
+
+	private Network activeNetwork() {
+		ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+		return manager.getActiveNetwork();
+	}
+
+	public DeviceSession deviceSession() {
+		return session;
+	}
+
+	public long connectionGeneration() {
+		return connectionGeneration;
+	}
 
 	String SystemLanguage = "";
 	boolean isLanguageReceivedFromPu = false;
@@ -1588,6 +1609,10 @@ public class MainActivity extends AppCompatActivity {
 												inputMethodManager.hideSoftInputFromInputMethod(input.getWindowToken(), 0);
 
 												URI addr = new URI(String.format("http://%s/", str));
+												if (!DeviceSession.validAddress(str)) throw new URISyntaxException(str, "Invalid device address");
+												disconnectDevice();
+												isLanguageReceivedFromPu = false;
+												promptWhenReady = true;
 												serverAddress = str;
 												textViewServerAddr.setText(serverAddress);
 												input.setText(serverAddress);
@@ -1600,16 +1625,6 @@ public class MainActivity extends AppCompatActivity {
 													Toast toast = makeToast(getApplicationContext(), R.string.str_device_address_not_saved, R.drawable.ic_icon_warning, Toast.LENGTH_SHORT);
 													toast.show();
 												}
-
-												if (mSocket != null && mSocket.isOpen())
-													mSocket.close();
-
-												else {
-													mSocket = null;
-													isWsConnecting = false;
-												}
-
-												isPuRead = false;
 
 												checkAvailInBackground = true;
 												lastAvailCheck = 0;
@@ -1770,17 +1785,28 @@ public class MainActivity extends AppCompatActivity {
 
 		WifiManager wifi = (WifiManager)getSystemService(Context.WIFI_SERVICE);
 
-		ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+		networkCallback = new ConnectivityManager.NetworkCallback() {
 			@Override
 			public void onAvailable(Network network) {
-				// network available
-				checkAvailInBackground = true;
-				checkAddressServer(false);
+				runOnUiThread(() -> {
+					if (isFinishing() || isDestroyed() || !network.equals(activeNetwork())) return;
+					if (sessionNetwork != null && !network.equals(sessionNetwork)) {
+						disconnectDevice(false);
+						return;
+					}
+					if (authenticating || (session == null && !promptWhenReady)) return;
+					checkAvailInBackground = true;
+					checkAddressServer(false);
+				});
 			}
 
 			@Override
 			public void onLost(Network network) {
-				// network unavailable
+				runOnUiThread(() -> {
+					if (isFinishing() || isDestroyed() || !network.equals(sessionNetwork)) return;
+					// The same private address on the next network can be a different device.
+					disconnectDevice(false);
+				});
 			}
 		};
 
@@ -1910,7 +1936,7 @@ public class MainActivity extends AppCompatActivity {
 					vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK));
 				}
 
-				String sUrl = String.format("http://%s/power/get", serverAddress);
+				String sUrl = String.format("http://%s/power", serverAddress);
 				new HttpRequest(MainActivity.this).execute(sUrl, "GET");
 			}
 		});
@@ -2010,11 +2036,7 @@ public class MainActivity extends AppCompatActivity {
 				if (mSocket != null && mSocket.isOpen()) {
 					TextView textViewMessage = findViewById(R.id.textViewMessage);
 					if (textViewMessage.getText().toString().trim().equals(getString(R.string.str_warning_no_connection))) {
-						checkAvailInBackground = false;
-						if (mSocket != null)
-							mSocket.close();
-						isPuRead = false;
-						refreshConnectButton();
+						disconnectDevice();
 						return;
 					}
 
@@ -2024,10 +2046,7 @@ public class MainActivity extends AppCompatActivity {
 							switch (which) {
 								case DialogInterface.BUTTON_POSITIVE:
 									// Yes button clicked
-									checkAvailInBackground = false;
-									if (mSocket != null)
-										mSocket.close();
-									isPuRead = false;
+									disconnectDevice();
 									break;
 
 								case DialogInterface.BUTTON_NEGATIVE:
@@ -2049,7 +2068,7 @@ public class MainActivity extends AppCompatActivity {
 							.setNegativeButton(R.string.No, dialogClickListener)
 							.show();
 
-				} else if (isWsConnecting || (mSocket != null && mSocket.isClosing()) || (isCheckingAddressServer && !checkAvailInBackground)) {
+				} else if (authenticating || isWsConnecting || (mSocket != null && mSocket.isClosing()) || (isCheckingAddressServer && !checkAvailInBackground)) {
 					Toast toast = makeToast(MainActivity.this, R.string.str_wait_until_operation_finished, R.drawable.ic_icon_wait, Toast.LENGTH_SHORT);
 					toast.show();
 				} else if (serverAddress == null || serverAddress.isBlank() || serverAddress.matches("^[0.:]+$") || serverAddress.matches("^.*:[:0]*$")) {
@@ -2145,6 +2164,10 @@ public class MainActivity extends AppCompatActivity {
 				// isPuRead = false;
 
 				if (serverAddress != null && !serverAddress.isBlank() && !isPerformingRequest && !isWaitingForTime && !isUpdating && !isTaring) {
+					if (session == null) {
+						requestPassword();
+						return;
+					}
 					isWaitingForTime = true;
 
 					if (mSocket != null && mSocket.isOpen()) {
@@ -2152,16 +2175,12 @@ public class MainActivity extends AppCompatActivity {
 
 						String sUrl = String.format("http://%s/pu", serverAddress);
 						new HttpRequest(MainActivity.this).execute(sUrl, "GET");
-
-						isPerformingRequest = true;
 					}
 					else {
 						isPuRead = false;
 
 						String sUrl = String.format("http://%s/datetime/get", serverAddress);
 						new HttpRequest(MainActivity.this).execute(sUrl, "GET");
-
-						isPerformingRequest = true;
 					}
 
 					textViewMessage.setAlpha(0.6f);
@@ -2180,6 +2199,10 @@ public class MainActivity extends AppCompatActivity {
 					return false;
 
 				if (serverAddress != null && !serverAddress.isBlank() && mSocket != null && mSocket.isOpen() && isPuRead) {
+					if (session == null || !DeviceSession.canManage(accessLevel, IsExecutable_PU == 1)) {
+						displayResult(getString(R.string.str_operation_not_permitted));
+						return true;
+					}
 
 					runOnUiThread(new Runnable() {
 						@Override
@@ -2201,7 +2224,7 @@ public class MainActivity extends AppCompatActivity {
 											Date currentDate = new Date();
 											String formattedDate = dateFormat.format(currentDate);
 
-											String sUrl = String.format("http://%s/datetime/set?val=" + formattedDate, serverAddress);
+											String sUrl = String.format("http://%s/datetime/set?val=%s", serverAddress, Uri.encode(formattedDate));
 											new HttpRequest(MainActivity.this).execute(sUrl, "POST");
 
 											isPuRead = false;
@@ -2363,7 +2386,8 @@ public class MainActivity extends AppCompatActivity {
 
 	private void initProgressDialog() {
 
-		if (lastReadStatus == 1) {
+		if (session == null || !isPuRead || mSocket == null || !mSocket.isOpen() ||
+				IsExecutable_PU != 1 || lastReadStatus != 0 || isPerformingRequest) {
 			displayResult(getString(R.string.str_operation_not_permitted));
 			return;
 		}
@@ -2380,6 +2404,8 @@ public class MainActivity extends AppCompatActivity {
 				// setListeners(notificationLayout);
 
 				// Create an instance of FileDownloader
+				final DeviceSession requester = session;
+				final int notificationId = View.generateViewId();
 				final FileDownloader downloadTask = new FileDownloader(MainActivity.this, String.format("http://%s/file/download?filename=fil/%s", serverAddress, fileName), outputFile);
 
 				NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2405,7 +2431,7 @@ public class MainActivity extends AppCompatActivity {
 				notificationBuilder.setProgress(100, 0, true);
 
 				Notification notification = notificationBuilder.build();
-				notificationManager.notify(/*notificationID*/ 1, notification);
+				notificationManager.notify(notificationId, notification);
 				notificationBuilder.setPriority(Notification.PRIORITY_DEFAULT);
 
 				notificationBuilder.setSilent(true);
@@ -2599,7 +2625,7 @@ public class MainActivity extends AppCompatActivity {
 						progressBar.setMax((int) fileSize);
 						notificationBuilder.setProgress(100, 0, false).setContentInfo(0 + "%");
 						notificationBuilder.setContentText(fileName).setOngoing(true);
-						notificationManager.notify(/*NOTIFICATION_ID*/1, notificationBuilder.build());
+						notificationManager.notify(notificationId, notificationBuilder.build());
 					}
 				};
 
@@ -2622,7 +2648,7 @@ public class MainActivity extends AppCompatActivity {
 						if (percentage != mLastClickTime[1])
 						{
 							mLastClickTime[1] = percentage;
-							notificationManager.notify(/*NOTIFICATION_ID*/1, notificationBuilder.build());
+							notificationManager.notify(notificationId, notificationBuilder.build());
 						}
 
 						runOnUiThread(new Runnable() {
@@ -2647,17 +2673,17 @@ public class MainActivity extends AppCompatActivity {
 						progressDialog.dismiss();
 
 						// cancel notification
-						notificationManager.cancel(/*NOTIFICATION_ID*/1);
+						notificationManager.cancel(notificationId);
+						if (isFinishing() || isDestroyed() || requester != session) return;
+						onFileReceiveStop();
 
 						if (downloadTask.isCancelled())
 						{
-							onFileReceiveStop();
-
 							notificationBuilder.setContentText("Download cancelled").setSubText(null)
 									.setOngoing(false)
 									// Removes the progress bar
 									.setProgress(0,0,false);
-							notificationManager.notify(/*NOTIFICATION_ID*/1, notificationBuilder.build());
+							notificationManager.notify(notificationId, notificationBuilder.build());
 
 							Toast toast = makeToast(MainActivity.this, "Download cancelled", R.drawable.ic_icon_warning, Toast.LENGTH_SHORT);
 							toast.show();
@@ -2672,7 +2698,7 @@ public class MainActivity extends AppCompatActivity {
 								.setOngoing(false)
 								// Removes the progress bar
 								.setProgress(0,0,false);
-						notificationManager.notify(/*id*/ 1, notificationBuilder.build());
+						notificationManager.notify(notificationId, notificationBuilder.build());
 
 						Toast toast = makeToast(MainActivity.this, "Download completed", R.drawable.ic_icon_information, Toast.LENGTH_SHORT);
 						toast.show();
@@ -2680,7 +2706,8 @@ public class MainActivity extends AppCompatActivity {
 				};
 
 				// Start the download
-				downloadTask.execute("parameters passed here");
+				isPerformingRequest = true;
+				downloadTask.execute();
 
 				/*
 				new Thread(new Runnable() {
@@ -2902,7 +2929,7 @@ public class MainActivity extends AppCompatActivity {
 			updateFunctionButtonState(connectButton, true);
 			connectButton.setText(R.string.btn_disconnect);
 			imageViewIconConnection.setImageResource(R.drawable.ic_icon_wifi);
-		} else if (isWsConnecting || (mSocket != null && mSocket.isClosing()) || (isCheckingAddressServer && !checkAvailInBackground)) {
+		} else if (authenticating || isWsConnecting || (mSocket != null && mSocket.isClosing()) || (isCheckingAddressServer && !checkAvailInBackground)) {
 			updateFunctionButtonState(connectButton, false);
 			connectButton.setText(R.string.Wait);
 			imageViewIconConnection.setImageResource(R.drawable.ic_icon_wait);
@@ -2958,7 +2985,9 @@ public class MainActivity extends AppCompatActivity {
 
 		String textContent = textViewUserName.getText().toString();
 
-		boolean canPerformAction = isConnected && isPuRead && !isPerformingRequest && !isTaring && accessLevel != CommonDefine.NotAccessLevel_ && accessLevel != CommonDefine.UnknownLevel_ && accessLevel < 255 && !textContent.isBlank() && hasWindowFocus() && (mDialog == null || !mDialog.isShowing());
+		boolean canPerformAction = session != null && isConnected && isPuRead && !isPerformingRequest && !isTaring
+				&& DeviceSession.validLevel(accessLevel) && !textContent.isBlank() && hasWindowFocus()
+				&& (mDialog == null || !mDialog.isShowing());
 
 		updateFunctionButtonState(findViewById(R.id.buttonShow), canPerformAction && IsExecutable(R.id.buttonShow) && ShowHiddenWeight != null && ShowHiddenWeight == false);
 		updateFunctionButtonState(findViewById(R.id.buttonHide), canPerformAction && IsExecutable(R.id.buttonHide) && ShowHiddenWeight != null && ShowHiddenWeight == true);
@@ -2969,6 +2998,7 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	private void updateFunctionButtonState(Button button, boolean state) {
+		if (button.getId() != R.id.buttonConnect) button.setEnabled(state);
 		TypedValue typedValue = new TypedValue();
 		getTheme().resolveAttribute(android.R.attr.disabledAlpha, typedValue, true);
 		float disabledAlpha = typedValue.getFloat();
@@ -2984,27 +3014,10 @@ public class MainActivity extends AppCompatActivity {
 
 	private boolean IsExecutable(int id)
 	{
-		if (IsExecutable_PU == -1 || accessLevel == CommonDefine.NotAccessLevel_ || accessLevel == CommonDefine.UnknownLevel_ || accessLevel >= 255) return false;
-
-		switch (id)
-		{
-			case R.id.buttonShow:
-			case R.id.buttonHide:
-				return IsExecutable_PU != 0;
-
-			case R.id.buttonPower:
-				return true;
-
-			case R.id.buttonReceipt:
-			case R.id.buttonReport:
-
-			case R.id.buttonTare:
-				return IsExecutable_PU != 0;
-		}
-
-		// MaxWiFiAccess || ID_Index_PU == CommonDefine.WiFiRemoteUserPageIndex_ || ID_Index_PU == CommonDefine.RemoteManagerLevel_ || ID_Index_PU == CommonDefine.WiFiRemotePandPageIndex_
-
-		return false;
+		if (session == null || !DeviceSession.validLevel(accessLevel) || accessLevel != session.level) return false;
+		if (id == R.id.buttonPower) return true;
+		return IsExecutable_PU == 1 && (id == R.id.buttonShow || id == R.id.buttonHide
+				|| id == R.id.buttonReceipt || id == R.id.buttonReport || id == R.id.buttonTare);
 	}
 
 	/*
@@ -3065,110 +3078,36 @@ public class MainActivity extends AppCompatActivity {
 
 	public void checkAddressServer(boolean showMessages) {
 
-		if (isWsConnecting || isPerformingRequest || isCheckingAddressServer || (mSocket != null && mSocket.isOpen() && isPuRead))
-			return;
-
+		if (authenticating || isWsConnecting || isPerformingRequest || isCheckingAddressServer
+				|| (mSocket != null && mSocket.isOpen() && isPuRead) || !DeviceSession.validAddress(serverAddress)) return;
 		isCheckingAddressServer = true;
-
-		Thread thread = new Thread(new Runnable() {
-
-			@Override
-			public void run() {
-
-				int timeout = 2000;
-
-				try {
-					// String ip = Pattern.compile(":.*$", Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(serverAddress).replaceAll("");
-
-					// final boolean isReachable = InetAddress.getByName(ip).isReachable(timeout);
-
-					String[] parts = Arrays.copyOf(serverAddress.split(":"), 2);
-
-					if (parts[0] == null || parts[0].isBlank()) {
-						isCheckingAddressServer = false;
-						return;
-					}
-
-					if (parts[1] == null || parts[1].isBlank()) {
-						parts[1] = "80";
-					}
-
-					int port = Integer.parseInt(parts[1]);
-
-					if (port <= 0 || port >= 65535) {
-						isCheckingAddressServer = false;
-						return;
-					}
-
-					InetAddress ip = InetAddress.getByName(parts[0]);
-
-					Socket socket = new Socket();
-
-					try {
-						socket.connect(new InetSocketAddress(ip, port), timeout);
-					}
-
-					catch (IOException e) {
-						e.printStackTrace();
-						socket.close();
-					}
-
-					final boolean wasConnected = socket.isConnected();
-
-					socket.close();
-
-					isPuRead = false;
-
-					isCheckingAddressServer = false;
-
-					runOnUiThread(new Runnable() {
-						@Override
-						public void run() {
-							if (wasConnected) {
-								if (!isPuRead && !isPerformingRequest && (mSocket == null || !mSocket.isClosing())) {
-									checkAvailInBackground = false;
-									String sUrl = String.format("http://%s/pu", serverAddress);
-									new HttpRequest(MainActivity.this).execute(sUrl, "GET");
-									isPerformingRequest = true;
-								}
-							} else {
-								if (showMessages && !isUpdating && (mSocket == null || !mSocket.isOpen())) {
-									Toast toast = makeToast(getApplicationContext(), R.string.str_device_not_reachable, R.drawable.ic_icon_disconnected, Toast.LENGTH_SHORT);
-									toast.show();
-								}
-							}
-							lastAvailCheck = System.currentTimeMillis();
-							isCheckingAddressServer = false;
-							isServerAvailable = wasConnected;
-							refreshConnectButton();
-						}
-					});
-
-					if (!wasConnected && mSocket != null && mSocket.isOpen()) {
-						// mSocket.closeConnection(0, "");
-					}
-
-				} catch (final Exception e) {
-					// Parse error here
-					e.printStackTrace();
-					isCheckingAddressServer = false;
-					runOnUiThread(new Runnable() {
-						@Override
-						public void run() {
-							String message = e.getMessage();
-							if (message != null && !(message = message.trim()).isBlank()) {
-								// Toast toast = makeToast(getApplicationContext(), message, R.drawable.ic_icon_error, Toast.LENGTH_LONG);
-								// toast.show();
-							}
-							isCheckingAddressServer = false;
-						}
-					});
-				}
-
+		final long generation = connectionGeneration;
+		final URI endpoint = URI.create("http://" + serverAddress);
+		new Thread(() -> {
+			boolean connected;
+			try (Socket socket = new Socket()) {
+				int port = endpoint.getPort() < 0 ? 80 : endpoint.getPort();
+				socket.connect(new InetSocketAddress(endpoint.getHost(), port), 2000);
+				connected = true;
+			} catch (IOException e) {
+				connected = false;
 			}
-		});
-
-		thread.start();
+			final boolean available = connected;
+			runOnUiThread(() -> {
+				if (generation != connectionGeneration || isFinishing() || isDestroyed()) return;
+				isCheckingAddressServer = false;
+				isServerAvailable = available;
+				lastAvailCheck = System.currentTimeMillis();
+				if (available && !isPerformingRequest && !authenticating && !isWsConnecting
+						&& (mSocket == null || !mSocket.isOpen())) {
+					checkAvailInBackground = false;
+					new HttpRequest(this).execute("http://" + serverAddress + "/pu");
+				} else if (!available && showMessages && !isUpdating && (mSocket == null || !mSocket.isOpen())) {
+					makeToast(this, R.string.str_device_not_reachable, R.drawable.ic_icon_disconnected, Toast.LENGTH_SHORT).show();
+				}
+				refreshConnectButton();
+			});
+		}, "PU availability").start();
 
 	}
 
@@ -3177,6 +3116,23 @@ public class MainActivity extends AppCompatActivity {
 	public void updateResults(String apiUrl, String result) {
 
 		refreshConnectButton();
+
+		if ("/auth".equals(apiUrl)) {
+			try {
+				JSONObject response = new JSONObject(result);
+				if (session == null || !Integer.valueOf(session.level).equals(response.get("accessLevel"))
+						|| !(response.get("executable") instanceof Boolean)) {
+					handleHttpErrorCode(401);
+					return;
+				}
+				IsExecutable_PU = response.getBoolean("executable") ? 1 : 0;
+			} catch (org.json.JSONException invalid) {
+				handleHttpErrorCode(401);
+				return;
+			}
+			connectSocket();
+			return;
+		}
 
 		if (apiUrl.contains("/pu")) {
 			final TextView textViewSerialNumber = findViewById(R.id.textViewSerialNumber);
@@ -3195,41 +3151,37 @@ public class MainActivity extends AppCompatActivity {
 
 			if (currentUser.equals("--")) currentUser = "";
 
+			lastReadStatus = -1;
 			if (parts[0].equalsIgnoreCase("Ready")) lastReadStatus = 0;
-			if (parts[0].equalsIgnoreCase("Busy")) { lastReadStatus = 1; isPerformingRequest = true; }
+			if (parts[0].equalsIgnoreCase("Busy")) lastReadStatus = 1;
 			if (parts[0].equalsIgnoreCase("Booting")) lastReadStatus = 2;
 
-			textViewSerialNumber.setText((Objects.equals(parts[0], "Ready") || !currentUser.isBlank()) && parts[1] != null && !parts[1].isBlank() ? String.format("%s %s", getString(R.string.SN).trim(), parts[1]) : getString(R.string.str_device_not_ready)); // Ready, Busy, Booting, Unknown
+			textViewSerialNumber.setText((Objects.equals(parts[0], "Ready") || !currentUser.isBlank()) && parts.length > 1 && parts[1] != null && !parts[1].isBlank() ? String.format("%s %s", getString(R.string.SN).trim(), parts[1]) : getString(R.string.str_device_not_ready)); // Ready, Busy, Booting, Unknown
 			textViewSerialNumber.setTypeface(
 					textViewSerialNumber.getText().toString().startsWith(getString(R.string.SN).trim())
 							? getTypeface(Typeface.MONOSPACE, false)
 							: getTypeface(Typeface.DEFAULT, true)
 					, Typeface.BOLD);
 
-			if (!parts[0].isBlank() && (parts[0].equalsIgnoreCase("Ready") || parts[0].equalsIgnoreCase("Booting"))) {
-				if (serverAddress == null || serverAddress.isBlank())
-					return;
-
-				isWaitingForTime = true;
-
+			if (session == null) {
+				// Resolve the controller language before login because changing it recreates this activity.
+				isPuRead = false;
+				checkAvailInBackground = promptWhenReady && lastReadStatus != 0;
+				if (lastReadStatus == 0 && promptWhenReady) {
+					if (isLanguageReceivedFromPu) requestPassword();
+					else new HttpRequest(this).execute("http://" + serverAddress + "/lang");
+				}
+			} else if (lastReadStatus == 0) {
+				checkAvailInBackground = true;
+				isPuRead = true;
 				if (mSocket != null && mSocket.isOpen()) {
+					isWaitingForTime = true;
 					mSocket.send("datetime");
-				}
-				else {
-					new HttpRequest(MainActivity.this).execute(String.format("http://%s/datetime/get", serverAddress));
-				}
-
-				if (!isWsConnecting && (mSocket == null || !mSocket.isOpen()) && !isPuRead) {
-					isPuRead = true;
+				} else if (!isWsConnecting) {
 					initWsConnection();
 				}
-
-				isPuRead = parts[0].equalsIgnoreCase("Ready") || parts[0].equalsIgnoreCase("Booting");
 			} else {
 				isPuRead = false;
-			}
-
-			if (!parts[0].isBlank()) {
 				checkAvailInBackground = true;
 			}
 
@@ -3311,31 +3263,18 @@ public class MainActivity extends AppCompatActivity {
 		if (apiUrl.contains("/username")) {
 			final TextView textViewUserName = findViewById(R.id.textViewUserName);
 
-			if (result == null || result.isBlank())
-				result = "";
-
-			final String[] parts = result.split("\n+");
-
+			String[] parts = result == null ? new String[0] : result.split("\n");
 			try {
-				final String currentUser = stringManagement(URLDecoder.decode(parts[0] == null || parts[0].isBlank() ? "" : parts[0].trim(), "ISO-8859-1")).trim();
-				textViewUserName.setText(!currentUser.equals("--") ? currentUser : "");
-			} catch (UnsupportedEncodingException e) {
-				e.printStackTrace();
-				textViewUserName.setText("");
-			}
-
-			try {
-				accessLevel = !(parts[1] == null || parts[1].isBlank()) ? Integer.parseInt(parts[1].trim()) : 0;
-			} catch (Exception e) {
-				e.printStackTrace();
-				accessLevel = 0;
-			}
-
-			try {
-				IsExecutable_PU = !(parts[2] == null || parts[2].isBlank()) ? Integer.parseInt(parts[1].trim()) : 0;
-			} catch (Exception e) {
-				e.printStackTrace();
-				IsExecutable_PU = 0;
+				if (session == null || parts.length != 3 || Integer.parseInt(parts[1].trim()) != session.level
+						|| !parts[2].trim().matches("[01]")) throw new IllegalArgumentException();
+				String name = stringManagement(URLDecoder.decode(parts[0].trim(), "ISO-8859-1")).trim();
+				if (name.isEmpty() || name.equals("--")) throw new IllegalArgumentException();
+				textViewUserName.setText(name);
+				accessLevel = session.level;
+				IsExecutable_PU = Integer.parseInt(parts[2].trim());
+			} catch (IllegalArgumentException | UnsupportedEncodingException invalid) {
+				handleHttpErrorCode(401);
+				return;
 			}
 
 			onUserNameUpdated();
@@ -3359,9 +3298,8 @@ public class MainActivity extends AppCompatActivity {
 					Toast toast = makeToast(getApplicationContext(), R.string.str_language_format_invalid, R.drawable.ic_icon_caution, Toast.LENGTH_LONG);
 					toast.show();
 				}
-				return;
 			}
-
+			if (session == null && promptWhenReady && !isFinishing()) requestPassword();
 			return;
 		}
 
@@ -3409,7 +3347,7 @@ public class MainActivity extends AppCompatActivity {
 			return;
 		}
 
-		if (apiUrl.contains("/power/get")) {
+		if (apiUrl.contains("/power")) {
 			result = result == null || result.isBlank() ? "" : result.trim();
 
 			String[] parts = result.split(",");
@@ -3515,7 +3453,13 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	private void requestPassword() {
-
+		if (isDestroyed() || isFinishing() || authenticating || (mDialog != null && mDialog.isShowing())) return;
+		if (!DeviceSession.validAddress(serverAddress)) {
+			findViewById(R.id.textViewServerAddr).performClick();
+			return;
+		}
+		promptWhenReady = false;
+		if (session == null) checkAvailInBackground = false;
 		runOnUiThread(new Runnable() {
 			@Override
 			public void run() {
@@ -3532,40 +3476,15 @@ public class MainActivity extends AppCompatActivity {
 
 				// Set up the input
 				final EditText input = new EditText(new ContextThemeWrapper(MainActivity.this, R.style.AppTheme_EditText));
-				input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+				input.setId(View.generateViewId());
+				input.setSaveEnabled(false);
+				input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
 				input.setImeOptions(input.getImeOptions() | EditorInfo.IME_FLAG_FORCE_ASCII);
 				input.setImeActionLabel(getString(R.string.Confirm), EditorInfo.IME_ACTION_DONE);
 				input.setSingleLine();
-				input.setText(currentPassword);
 				input.setTypeface(getTypeface(Typeface.DEFAULT, false), Typeface.NORMAL);
-				// input.setTypeface(getTypeface(Typeface.defaultFromStyle(Typeface.NORMAL), false));
-				// input.setHint(R.string.str_enter_password);
-				input.setFilters(new InputFilter[] { new InputFilter.LengthFilter(CommonDefine.FCSTS_) });
 				input.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
 				input.setTextDirection(View.TEXT_DIRECTION_LTR);
-
-				input.addTextChangedListener(new TextWatcher() {
-					boolean deleting = false;
-					int lastCount = 0;
-
-					@Override
-					public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-						// Nothing happens here
-					}
-
-					@Override
-					public void onTextChanged(CharSequence s, int start, int before, int count) {
-						deleting = lastCount >= count;
-					}
-
-					@Override
-					public void afterTextChanged(Editable editable) {
-						if (!deleting) {
-							String text = editable.toString();
-
-						}
-					}
-				});
 
 				// Create a toggle visibility Button
 				Button toggleButton = new Button(MainActivity.this, null, R.style.ButtonStyle);
@@ -3576,15 +3495,12 @@ public class MainActivity extends AppCompatActivity {
 						RelativeLayout.LayoutParams.WRAP_CONTENT);
 				editTextParams.addRule(RelativeLayout.CENTER_IN_PARENT);
 				editTextParams.addRule(RelativeLayout.ALIGN_PARENT_START);
-				// editTextParams.addRule(RelativeLayout.RIGHT_OF, toggleButton.getId());
+				editTextParams.addRule(RelativeLayout.LEFT_OF, toggleButton.getId());
 
 				RelativeLayout.LayoutParams buttonParams = new RelativeLayout.LayoutParams(
 						RelativeLayout.LayoutParams.WRAP_CONTENT,
 						RelativeLayout.LayoutParams.WRAP_CONTENT);
-				buttonParams.addRule(RelativeLayout.ALIGN_TOP, input.getId());
-				buttonParams.addRule(RelativeLayout.ALIGN_BOTTOM, input.getId());
 				buttonParams.addRule(RelativeLayout.CENTER_VERTICAL);
-				buttonParams.addRule(RelativeLayout.LEFT_OF, toggleButton.getId());
 				buttonParams.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
 
 				final int lineHeight = input.getLineHeight();
@@ -3607,7 +3523,7 @@ public class MainActivity extends AppCompatActivity {
 							v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK));
 						}
 
-						// toggleButton.setText(visible ? R.string.Show : R.string.Hide);
+						toggleButton.setContentDescription(getString(visible ? R.string.Show : R.string.Hide));
 
 						Drawable drawable = getDrawable(visible ? R.drawable.ic_visibility_on : R.drawable.ic_visibility_off);
 						drawable.setBounds( 0, 0, lineHeight, lineHeight );
@@ -3615,7 +3531,10 @@ public class MainActivity extends AppCompatActivity {
 					}
 				});
 
-				toggleButton.performClick();
+				Drawable visibility = getDrawable(R.drawable.ic_visibility_on);
+				toggleButton.setContentDescription(getString(R.string.Show));
+				visibility.setBounds(0, 0, lineHeight, lineHeight);
+				toggleButton.setCompoundDrawables(null, null, visibility, null);
 
 				RelativeLayout inputGroup = new RelativeLayout(MainActivity.this);
 				inputGroup.setLayoutParams(new RelativeLayout.LayoutParams(
@@ -3636,7 +3555,7 @@ public class MainActivity extends AppCompatActivity {
 
 				// Create a TextView
 				TextView textView = new TextView(MainActivity.this);
-				textView.setText(R.string.str_enter_password);
+				textView.setText(getString(R.string.str_enter_password, serverAddress));
 
 				textView.setTextColor(getColor(R.color.colorForeground));
 				textView.setTextSize(16);
@@ -3729,12 +3648,11 @@ public class MainActivity extends AppCompatActivity {
 					@Override
 					// public void onClick(DialogInterface dialog, int which) {
 					public void onClick(View view) {
-						String str = input.getText().toString().trim();
-
-						if (str.isBlank())
+						String password = input.getText().toString();
+						if (!DeviceSession.validPassword(password)) {
+							input.setError(getString(R.string.str_login_format));
 							return;
-
-						currentPassword = str;
+						}
 
 						InputMethodManager inputMethodManager = (InputMethodManager) MainActivity.this.getSystemService(Context.INPUT_METHOD_SERVICE);
 						inputMethodManager.hideSoftInputFromWindow(input.getWindowToken(), 0);
@@ -3742,7 +3660,7 @@ public class MainActivity extends AppCompatActivity {
 
 						dialog.dismiss();
 
-						doLogin();
+						doLogin(password);
 					}
 				};
 
@@ -3755,7 +3673,7 @@ public class MainActivity extends AppCompatActivity {
 						final Dialog mDialog = dialog;
 						String text = input.getText().toString().trim();
 
-						if (!text.isBlank() && !text.equals(currentPassword))
+						if (!text.isEmpty())
 						{
 							AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this, R.style.AlertDialogStyle)
 									.setIcon(R.drawable.ic_icon_question)
@@ -3849,6 +3767,8 @@ public class MainActivity extends AppCompatActivity {
 
 				// builder.show();
 
+				dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+				dialog.setOnDismissListener(ignored -> input.getText().clear());
 				dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
 
 				dialog.setCancelable(false);
@@ -3908,7 +3828,7 @@ public class MainActivity extends AppCompatActivity {
 	HttpRequest backgroundDateChecker = null;
 
 	public void onDateTimeReceived(LocalDateTime localDateTime, String server) {
-		if (localDateTime == null || server.isBlank()) {
+		if (localDateTime == null || server == null || server.isBlank()) {
 			return;
 		}
 
@@ -3935,7 +3855,7 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	private void systemRoutine() {
-		if (isWsConnecting || isPerformingRequest || isUpdating || isTaring || mSocket == null || !mSocket.isOpen())
+		if (session == null || authenticating || isWsConnecting || isPerformingRequest || isUpdating || isTaring || mSocket == null || !mSocket.isOpen())
 			return;
 
 		TextView textViewUserName = ((TextView)findViewById(R.id.textViewUserName));
@@ -3975,29 +3895,123 @@ public class MainActivity extends AppCompatActivity {
 		}
 	}
 
-	private void doLogin() {
-		// disconnect any open sockets first
-		if (mSocket != null && mSocket.isOpen())
-			mSocket.close();
-		else
-			mSocket = null;
-
+	private void forgetSession(boolean revoke) {
+		++connectionGeneration;
+		DeviceSession old = session;
+		session = null;
+		sessionNetwork = null;
+		promptWhenReady = false;
+		authenticating = false;
 		checkAvailInBackground = false;
+		isCheckingAddressServer = false;
 		isWsConnecting = false;
+		isPerformingRequest = false;
+		isWaitingForTime = false;
 		isPuRead = false;
+		isTaring = false;
+		isUpdating = false;
+		lastReadStatus = -1;
+		accessLevel = 0;
+		IsExecutable_PU = 0;
+		ShowHiddenWeight = null;
+		Arrays.fill(PrintPaperInfo, -1);
+		Arrays.fill(BulkData, (byte) 0);
+		SocketClient previousSocket = mSocket;
+		mSocket = null;
+		if (previousSocket != null) previousSocket.stop();
+		if (revoke && old != null) AsyncTask.execute(old::logout);
+	}
 
-		// refresh state
-		runOnUiThread(new Runnable() {
-			@Override
-			public void run() {
-				refreshConnectButton();
+	public void disconnectDevice() {
+		disconnectDevice(true);
+	}
+
+	private void disconnectDevice(boolean revoke) {
+		forgetSession(revoke);
+		if (dialogSetTime != null) {
+			dialogSetTime.dismiss();
+			dialogSetTime = null;
+		}
+		if (mDialog != null && mDialog.isShowing()) mDialog.dismiss();
+		ImageView receipt = findViewById(R.id.imageViewPrintPaper);
+		receipt.setImageDrawable(null);
+		receipt.setVisibility(View.GONE);
+		onWsDisconnected(0, "", false);
+	}
+
+	private void doLogin(String password) {
+		if (authenticating || !DeviceSession.validAddress(serverAddress)) return;
+		disconnectDevice();
+		final Network network = activeNetwork();
+		if (network == null) {
+			displayResult(getString(R.string.str_connection_error));
+			return;
+		}
+		// Pin even queued logout requests to the network that issued the bearer.
+		final DeviceSession.Transport transport = url ->
+				(HttpURLConnection) network.openConnection(url, Proxy.NO_PROXY);
+		sessionNetwork = network;
+		authenticating = true;
+		final String address = serverAddress;
+		final long generation = connectionGeneration;
+		refreshConnectButton();
+
+		// Serialize revocation of the previous account before asking for a new session.
+		AsyncTask.execute(() -> {
+			if (generation != connectionGeneration) return;
+			DeviceSession accepted = null;
+			int failure = 0;
+			try {
+				JSONObject response = new JSONObject(DeviceSession.login(transport, address, password));
+				Object level = response.get("accessLevel");
+				Object executable = response.get("executable");
+				Object token = response.get("token");
+				if (level instanceof Integer && executable instanceof Boolean && token instanceof String) {
+					accepted = new DeviceSession(transport, address, (String) token, (Integer) level, (Boolean) executable);
+				}
+			} catch (DeviceSession.Rejected rejection) {
+				failure = rejection.status;
+			} catch (Exception invalid) {
+				// Neither exception text nor response bodies are safe to log here.
 			}
+			final DeviceSession result = accepted;
+			final int status = failure;
+			runOnUiThread(() -> {
+				if (generation != connectionGeneration || isFinishing() || isDestroyed()) {
+					if (result != null) AsyncTask.execute(result::logout);
+					return;
+				}
+				if (!network.equals(activeNetwork())) {
+					disconnectDevice(false);
+					return;
+				}
+				authenticating = false;
+				if (result == null) {
+					sessionNetwork = null;
+					int message = R.string.str_connection_error;
+					switch (status) {
+						case 400: message = R.string.str_login_format; break;
+						case 401: message = R.string.str_login_rejected; break;
+						case 403: message = R.string.str_operation_not_permitted; break;
+						case 429: message = R.string.str_login_throttled; break;
+						case 503: message = R.string.str_device_not_ready; break;
+					}
+					refreshConnectButton();
+					makeToast(this, message, R.drawable.ic_icon_error, Toast.LENGTH_LONG).show();
+					if (status == 400 || status == 401) requestPassword();
+					return;
+				}
+				session = result;
+				accessLevel = result.level;
+				IsExecutable_PU = result.executable ? 1 : 0;
+				checkAvailInBackground = true;
+				connectSocket();
+			});
 		});
-
-
 	}
 
 	private void getReceipt() {
+		final DeviceSession requester = session;
 
 		AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this, R.style.AlertDialogStyle);
 		builder.setIcon(R.drawable.ic_icon_information);
@@ -4196,7 +4210,8 @@ public class MainActivity extends AppCompatActivity {
 						if (num <= 0 || num > max_rcpt_size)
 							throw new NumberFormatException(getString(R.string.str_invalid_number_specified));
 
-						if (serverAddress == null || serverAddress.isBlank())
+						if (requester != session || !IsExecutable(R.id.buttonReceipt) ||
+								serverAddress == null || serverAddress.isBlank() || lastReadStatus != 0)
 							return;
 
 						PrintPaperInfo[1] = num;
@@ -4331,20 +4346,12 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	private void getReport() {
+		Arrays.fill(PrintPaperInfo, -1);
+		pickReportDate(session, null);
+	}
 
-		if (PrintPaperInfo[0] != 2 || PrintPaperInfo[1] != 1)
-			PrintPaperInfo[1] = -1;
-
-		String whatType = "";
-
-		switch (PrintPaperInfo[1]) {
-			case -1:
-				whatType = getString(R.string.str_start_date);
-				break;
-			case 1:
-				whatType = getString(R.string.str_end_date);
-				break;
-		}
+	private void pickReportDate(DeviceSession requester, int[] start) {
+		String whatType = getString(start == null ? R.string.str_start_date : R.string.str_end_date);
 
 		if (!whatType.isBlank()) {
 			String msg = String.format(getString(R.string.str_enter_item), whatType.trim());
@@ -4376,117 +4383,57 @@ public class MainActivity extends AppCompatActivity {
 				.setListener(new PersianPickerListener() {
 					@Override
 					public void onDateSelected(@NotNull PersianPickerDate persianPickerDate) {
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getTimestamp()); //675930448000
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getGregorianDate()); //Mon Jun 03 10:57:28 GMT+04:30 1991
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getPersianLongDate()); // دوشنبه 13 خرداد 1370
-						// Log.d(TAG, "onDateSelected: " + persianPickerDate.getPersianMonthName()); //خرداد
-						// Log.d(TAG, "onDateSelected: " + PersianCalendarUtils.isPersianLeapYear(persianPickerDate.getPersianYear())); //true
-						// Toast.makeText(getApplicationContext(), persianPickerDate.getPersianYear() + "/" + persianPickerDate.getPersianMonth() + "/" + persianPickerDate.getPersianDay(), Toast.LENGTH_SHORT).show();
-						// toast.cancel();
-
-						PrintPaperInfo[0] = 2;
-
-						switch (PrintPaperInfo[1]) {
-							case -1:
-								PrintPaperInfo[1] = 1;
-								fromDate[0] = persianPickerDate.getPersianYear();
-								fromDate[1] = persianPickerDate.getPersianMonth();
-								fromDate[2] = persianPickerDate.getPersianDay();
-								getReport();
-								break;
-
-							case 1:
-								PrintPaperInfo[1] = -1;
-								toDate[0] = persianPickerDate.getPersianYear();
-								toDate[1] = persianPickerDate.getPersianMonth();
-								toDate[2] = persianPickerDate.getPersianDay();
-
-								String sUrl = String.format(
-										"http://%s/report?fromYear=%s&fromMonth=%s&fromDay=%s&toYear=%s&toMonth=%s&toDay=%s",
-										serverAddress, fromDate[0], fromDate[1], fromDate[2], toDate[0], toDate[1],
-										toDate[2]);
-								HttpRequest request = new HttpRequest(MainActivity.this);
-								request.collectAsBulk = true;
-								request.showProgress = true;
-								request.execute(sUrl, "POST");
-								break;
-
-							default:
-								PrintPaperInfo[1] = -1;
+						if (requester != session || !IsExecutable(R.id.buttonReport) ||
+								lastReadStatus != 0 || isPerformingRequest || isFinishing() || isDestroyed()) return;
+						int[] date = {persianPickerDate.getPersianYear(), persianPickerDate.getPersianMonth(),
+								persianPickerDate.getPersianDay()};
+						if (start == null) {
+							pickReportDate(requester, date);
+							return;
 						}
-
+						System.arraycopy(start, 0, fromDate, 0, 3);
+						System.arraycopy(date, 0, toDate, 0, 3);
+						String url = String.format(Locale.ROOT,
+								"http://%s/report?fromYear=%d&fromMonth=%d&fromDay=%d&toYear=%d&toMonth=%d&toDay=%d",
+								serverAddress, start[0], start[1], start[2], date[0], date[1], date[2]);
+						HttpRequest request = new HttpRequest(MainActivity.this);
+						request.collectAsBulk = true;
+						request.showProgress = true;
+						request.execute(url, "POST");
 					}
 
 					@Override
 					public void onDismissed() {
-						PrintPaperInfo[0] = -1;
-						PrintPaperInfo[1] = -1;
+						// The first picker may be dismissed after its successor opens.
 					}
-
 				});
-
 		picker.show();
-
-		PrintPaperInfo[0] = -1;
-
 	}
 
 	private boolean isWsConnecting = false;
 
 	public void initWsConnection() {
 
-		if (serverAddress == null || serverAddress.isBlank()) {
-			if (mSocket != null && mSocket.isOpen())
-				mSocket.close();
-			else
-				mSocket = null;
-			isWsConnecting = false;
+		if (authenticating || isWsConnecting || (mSocket != null && mSocket.isOpen())) return;
+		if (session == null) {
+			requestPassword();
 			return;
 		}
+		// Recheck a retained session after a transport failure before opening a new socket.
+		new HttpRequest(this).execute("http://" + serverAddress + "/auth");
+	}
 
-		if (mSocket == null)
-			isWsConnecting = false;
-
-		if (isWsConnecting) {
-			Toast toast = makeToast(getApplicationContext(), R.string.str_another_connection_requested, R.drawable.ic_icon_wait, Toast.LENGTH_SHORT);
-			toast.show();
-			return;
-
-			// isWsConnecting = false;
-			// mSocket = null;
-
-			// mSocket.reconnect();
-			// return;
-		}
-
-		// || mSocket.isClosing() || mSocket.getReadyState() == ReadyState.NOT_YET_CONNECTED
-		if (mSocket != null && (mSocket.isOpen())) {
-			// Toast toast = makeToast(getApplicationContext(), R.string.str_cannot_make_new_connection, R.drawable.ic_icon_warning, Toast.LENGTH_SHORT);
-			// toast.show();
-			return;
-		}
-
+	private void connectSocket() {
+		if (session == null || isWsConnecting || (mSocket != null && mSocket.isOpen())) return;
 		try {
-			String wsAddress = String.format("ws://%s/ws", serverAddress);
-
-			mSocket = new SocketClient(wsAddress, MainActivity.this);
-
-			if (mSocket != null && !mSocket.isClosing()) {
-				if (mSocket.isOpen())
-					mSocket.reconnect();
-
-				else
-					mSocket.connect();
-			}
-
+			URI uri = URI.create("ws://" + serverAddress + "/ws");
+			mSocket = new SocketClient(uri, this, session, sessionNetwork);
 			isWsConnecting = true;
-
 			setTextViewMessage(R.string.str_connecting_to_device);
-		} catch (Exception e) {
-			// URISyntaxException
-			e.printStackTrace();
-
-			mSocket = null;
+			mSocket.connect();
+		} catch (RuntimeException error) {
+			disconnectDevice();
+			displayResult(getString(R.string.str_connection_error));
 		}
 
 	}
@@ -4520,7 +4467,16 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	public void onWsDisconnected(final int code, final String reason, final boolean remote) {
-
+		mSocket = null;
+		if (code == 1008 || reason.startsWith("Invalid status code received: 401")) {
+			handleHttpErrorCode(401);
+			return;
+		}
+		if (reason.startsWith("Invalid status code received: 403")) {
+			disconnectDevice();
+			handleHttpErrorCode(403);
+			return;
+		}
 		boolean isReconnecting = isUpdating || (checkAvailInBackground && isPerformingRequest), wasUpdating = isUpdating;
 
 		yearPU = 0;
@@ -4621,16 +4577,21 @@ public class MainActivity extends AppCompatActivity {
 		});
 	}
 
-	private boolean handleHttpErrorCode(int statusCode) {
-		// Toast.makeText(MainActivity.this, "Found code: " + statusCode, Toast.LENGTH_LONG).show();
+	public boolean handleHttpErrorCode(int statusCode) {
+		if (statusCode == 401) {
+			disconnectDevice();
+			makeToast(this, R.string.str_session_ended, R.drawable.ic_icon_warning, Toast.LENGTH_LONG).show();
+			requestPassword();
+			return true;
+		}
+		if (statusCode == 403) {
+			PrintPaperInfo[0] = -1;
+			isTaring = false;
+			displayResult(getString(R.string.str_operation_not_permitted));
+			refreshConnectButton();
+			return true;
+		}
 		return false;
-	}
-
-	public void onWsError(final Exception e) {
-		isWsConnecting = false;
-		mSocket = null;
-
-		// onWsDisconnected(0, e.getMessage(), false);
 	}
 
 	int ID_Index_PU = 0, IsExecutable_PU = 0;
@@ -4745,9 +4706,6 @@ public class MainActivity extends AppCompatActivity {
 
 					final TextView textViewSerialNumber = findViewById(R.id.textViewSerialNumber);
 
-					if (lastReadStatus == 1 && isPerformingRequest && result.equalsIgnoreCase("status:0"))
-						isPerformingRequest = false;
-
 					if (!isPerformingRequest && lastReadStatus == 0 && result.equalsIgnoreCase("status:0"))
 						return;
 
@@ -4768,8 +4726,6 @@ public class MainActivity extends AppCompatActivity {
 							textViewSerialNumber.setTypeface(getTypeface(Typeface.DEFAULT, true), Typeface.BOLD);
 							isPuRead = false;
 						}
-
-						if (status == 1) isPerformingRequest = true;
 
 						lastReadStatus = status;
 					} catch (Exception e) {
@@ -4810,13 +4766,12 @@ public class MainActivity extends AppCompatActivity {
 				}
 
 				if (result.startsWith("level:")) {
-					try {
-						accessLevel = Integer.parseInt(result.replace("level:", ""));
-					} catch (Exception e) {
-						e.printStackTrace();
-						accessLevel = 0;
+					if (session == null || !result.substring(6).trim().equals(Integer.toString(session.level))) {
+						handleHttpErrorCode(401);
+						return;
 					}
-					onUserNameUpdated();
+					accessLevel = session.level;
+					refreshConnectButton();
 					return;
 				}
 
@@ -5263,85 +5218,33 @@ public class MainActivity extends AppCompatActivity {
 	}
 
 	public void onHttpError(final Exception e, HttpRequest r) {
-		if (!r.apiUrl.contains(serverAddress))
-			return;
-
-		runOnUiThread(new Runnable() {
-			@Override
-			public void run() {
-
-				String reason = e.getMessage();
-
-				if (reason != null && !reason.isBlank())
-				{
-					String message = getString(R.string.str_request_failed) + "\n" + reason;
-
-					if (reason.toLowerCase().startsWith("failed to connect to"))
-						message = getString(R.string.str_connection_failed);
-
-					if (!message.isBlank()) {
-						Toast toast = makeToast(getApplicationContext(), message, R.drawable.ic_icon_error, Toast.LENGTH_LONG);
-						toast.show();
-					}
-				}
-
-				if (e instanceof ConnectException && isServerAvailable) {
-					checkAvailInBackground = false;
-					// TextView textViewServerAddress = findViewById(R.id.textViewServerAddr);
-					// textViewServerAddress.performClick();
-
-					// isPuRead = false;
-				}
-			}
-		});
+		if (!r.current()) return;
+		isWaitingForTime = false;
+		PrintPaperInfo[0] = -1;
+		makeToast(this, R.string.str_connection_failed, R.drawable.ic_icon_error, Toast.LENGTH_LONG).show();
 	}
 
-	public void onHttpError(final int statusCode, final String responseMessage, final String url, HttpRequest request) {
-		if (!url.contains(serverAddress))
+	public void onHttpError(int statusCode, String responseMessage, String path, HttpRequest request) {
+		if (!request.current()) return;
+		isWaitingForTime = false;
+		PrintPaperInfo[0] = -1;
+		if (handleHttpErrorCode(statusCode)) return;
+		if ("/pu".equals(path)) {
+			isPuRead = false;
+			checkAvailInBackground = false;
+			if (mSocket != null) mSocket.close();
+		}
+		if ("/lang".equals(path) && session == null && promptWhenReady) {
+			requestPassword();
 			return;
-
-		runOnUiThread(new Runnable() {
-			@Override
-			public void run() {
-				String message = getString(R.string.str_request_failed) + "\n" + statusCode + " " + responseMessage;
-
-				if (url.contains("/pu")) {
-					isPuRead = false;
-					checkAvailInBackground = false;
-					if (mSocket != null && mSocket.isOpen())
-						mSocket.close();
-					else
-						mSocket = null;
-				}
-
-				if (!request.urlConnection.getContentType().contains("text/html"))
-				{
-					if (url.contains("/receipt") || url.contains("/report")) {
-						String Kind = getString(R.string.File);
-						if (url.contains("/receipt")) Kind = getString(R.string.Receipt);
-						if (url.contains("/report")) Kind = getString(R.string.Report);
-						if (statusCode == 404)
-							message = String.format(getString(R.string.str_specified_not_exist), Kind);
-						if (statusCode == 403)
-							message = getString(R.string.str_operation_not_permitted);
-						if (statusCode == 500)
-							message = getString(R.string.str_request_failed).replaceAll(":", "") + ".";
-
-						displayResult(message);
-
-						message = "";
-					}
-				}
-
-				if (handleHttpErrorCode(statusCode)) message = ""; // handled
-
-				if (!message.isBlank()) {
-					Toast toast = makeToast(getApplicationContext(), message, R.drawable.ic_icon_error, Toast.LENGTH_LONG);
-					toast.show();
-				}
-
-			}
-		});
+		}
+		if (statusCode == 404 && ("/receipt".equals(path) || "/report".equals(path))) {
+			String kind = getString("/receipt".equals(path) ? R.string.Receipt : R.string.Report);
+			displayResult(getString(R.string.str_specified_not_exist, kind));
+			return;
+		}
+		String message = getString(R.string.str_request_failed) + " " + statusCode;
+		makeToast(this, message, R.drawable.ic_icon_error, Toast.LENGTH_LONG).show();
 	}
 
 	@Override
@@ -5390,13 +5293,13 @@ public class MainActivity extends AppCompatActivity {
 
 	@Override
 	public void onDestroy() {
+		if (mHandler != null && mRunnable != null) mHandler.removeCallbacks(mRunnable);
+		if (networkCallback != null) {
+			ConnectivityManager connectivity = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+			connectivity.unregisterNetworkCallback(networkCallback);
+		}
+		forgetSession(true);
 		super.onDestroy();
-
-		if (mHandler != null && mRunnable != null)
-			mHandler.removeCallbacks(mRunnable);
-
-		if (mSocket != null && mSocket.isOpen())
-			mSocket.close();
 	}
 
 	@Override

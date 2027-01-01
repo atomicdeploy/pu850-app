@@ -1,40 +1,31 @@
 package com.pandcaspian.indicator.utils;
 
 import android.app.ProgressDialog;
+import android.net.Network;
 import android.content.DialogInterface;
-import android.util.Log;
 import android.view.ContextThemeWrapper;
-import android.view.LayoutInflater;
-import android.view.View;
-import android.widget.Button;
-import android.widget.LinearLayout;
-
-import androidx.core.content.res.ResourcesCompat;
 
 import com.pandcaspian.indicator.MainActivity;
 import com.pandcaspian.indicator.R;
 
 import java.net.URI;
-import java.nio.ByteBuffer;
 
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.handshake.ServerHandshake;
 
 public class SocketClient extends WebSocketClient {
+	private final MainActivity ctx;
+	private final DeviceSession session;
+	private final ProgressDialog progressDialog;
 
-	MainActivity ctx;
-
-	ProgressDialog progressDialog;
-
-	public SocketClient(URI serverURI, MainActivity _ctx) {
+	public SocketClient(URI serverURI, MainActivity context, DeviceSession session, Network network) {
 		super(serverURI);
-
-		ctx = _ctx;
-
+		this.ctx = context;
+		this.session = session;
+		setSocketFactory(network.getSocketFactory());
+		setDnsResolver(uri -> network.getByName(uri.getHost()));
+		addHeader("Authorization", session.socketAuthorization(serverURI));
 		setConnectionLostTimeout(10);
-
-		// Proxy proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("192.168.1.30", 8888));
-		// setProxy(proxy);
 
 		progressDialog = new ProgressDialog(new ContextThemeWrapper(ctx, R.style.ProgressDialogStyle));
 		progressDialog.setTitle(ctx.getString(R.string.str_connecting_to_device));
@@ -42,73 +33,60 @@ public class SocketClient extends WebSocketClient {
 		progressDialog.setCancelable(true);
 		progressDialog.setIndeterminate(true);
 		progressDialog.setProgressStyle(ProgressDialog.STYLE_SPINNER);
-		// progressDialog.setIndeterminateDrawable(ctx.getResources().getDrawable(R.drawable.ic_icon_wait));
 		progressDialog.setIcon(R.drawable.ic_icon_wifi);
-		progressDialog.setOnCancelListener(new DialogInterface.OnCancelListener()
-		{
-			@Override
-			public void onCancel(DialogInterface dialog) {
-				// ctx.onWsError(new Exception(""));
-				closeConnection(0, ""); // close(0, "");
-				progressDialog.dismiss();
-			}
+		progressDialog.setOnCancelListener(dialog -> {
+			if (current()) ctx.disconnectDevice();
 		});
-
-		progressDialog.setButton(DialogInterface.BUTTON_NEGATIVE, ctx.getString(R.string.Cancel), new DialogInterface.OnClickListener() {
-			@Override
-			public void onClick(DialogInterface dialog, int which) {
-				progressDialog.cancel();
-			}
-		});
-
+		progressDialog.setButton(DialogInterface.BUTTON_NEGATIVE, ctx.getString(R.string.Cancel),
+				(dialog, which) -> progressDialog.cancel());
 		progressDialog.getWindow().setBackgroundDrawable(ctx.getResources().getDrawable(R.drawable.rounded_dialog));
-
 		progressDialog.show();
 	}
 
-	public SocketClient(String serverURI, MainActivity _ctx) {
-		// The `dnsResolver` method is already built into the class, use that to resolve IP later
-		this(URI.create(serverURI), _ctx);
+	// Run only on the UI thread, immediately before dispatch. A late close or
+	// message from the previous user must never update a replacement session.
+	private boolean current() {
+		return !ctx.isFinishing() && !ctx.isDestroyed() && ctx.mSocket == this && ctx.deviceSession() == session;
+	}
+
+	public void stop() {
+		if (!ctx.isDestroyed()) progressDialog.dismiss();
+		close();
 	}
 
 	@Override
 	public void onOpen(ServerHandshake handshakeData) {
-		Log.i("WebSocketClient", "new websocket connection opened");
-		// Send WebSocket message
-		// send("client:helloWorld");
-
-		send("weight");
-
-		if (progressDialog != null) progressDialog.dismiss();
-
-		ctx.onWsConnected();
+		ctx.runOnUiThread(() -> {
+			if (!current() || !isOpen()) {
+				stop();
+				return;
+			}
+			progressDialog.dismiss();
+			ctx.onWsConnected();
+			if (current() && isOpen()) send("weight");
+		});
 	}
 
 	@Override
 	public void onClose(int code, String reason, boolean remote) {
-		Log.e("WebSocketClient", String.format("closed websocket with exit code %d additional info: %s", code, reason));
-		if (progressDialog != null) progressDialog.dismiss();
-		ctx.onWsDisconnected(code, reason, remote);
+		ctx.runOnUiThread(() -> {
+			if (!ctx.isDestroyed()) progressDialog.dismiss();
+			if (current()) ctx.onWsDisconnected(code, reason, remote);
+		});
 	}
 
 	@Override
 	public void onMessage(String message) {
-		Log.d("WebSocketClient", String.format("received message: %s", message));
-		ctx.onWsUpdate(message);
+		ctx.runOnUiThread(() -> {
+			if (current() && isOpen()) ctx.onWsUpdate(message);
+		});
 	}
 
 	@Override
-	public void onMessage(ByteBuffer message) {
-		Log.d("WebSocketClient", "received ByteBuffer");
-		// (TODO)
+	public void onError(Exception error) {
+		// The close callback owns session cleanup and handshake rejection.
+		ctx.runOnUiThread(() -> {
+			if (current()) progressDialog.dismiss();
+		});
 	}
-
-	@Override
-	public void onError(Exception e) {
-		if (progressDialog != null) progressDialog.dismiss();
-		ctx.onWsError(e);
-
-		e.printStackTrace();
-	}
-
 }

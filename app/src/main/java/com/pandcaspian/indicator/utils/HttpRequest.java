@@ -1,16 +1,12 @@
 package com.pandcaspian.indicator.utils;
 
 import android.app.ProgressDialog;
-import android.content.DialogInterface;
 import android.os.AsyncTask;
-import android.util.Log;
 import android.view.ContextThemeWrapper;
 import android.widget.Toast;
 
 import com.pandcaspian.indicator.MainActivity;
 import com.pandcaspian.indicator.R;
-
-import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
@@ -18,284 +14,161 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 
 public class HttpRequest extends AsyncTask<String, Integer, String> {
-
 	private final MainActivity context;
-	ProgressDialog progressDialog;
-
-	private static final String TAG = "HttpRequest";
+	private final DeviceSession session;
+	private final long generation;
+	private ProgressDialog progressDialog;
+	private String path;
+	private byte[] bulk;
+	private int status;
+	private String responseMessage;
+	private Exception failure;
+	private boolean started;
 	public boolean inBackground = false, showProgress = false;
 	public boolean collectAsBulk = false;
 
-	public HttpURLConnection urlConnection = null;
-	public String apiUrl; // Url of api
-
-	// private JSONObject postData; // JSON body of the post
-
-	// Constructor
-	public HttpRequest(MainActivity _ctx) {
-		context = _ctx;
+	public HttpRequest(MainActivity context) {
+		this.context = context;
+		session = context.deviceSession();
+		generation = context.connectionGeneration();
 	}
 
-	// public void setPostData(/*Map<String, String>*/JSONObject postData)
-	// {
-	// 	if (postData != null) {
-	// 		this.postData = postData; // new JSONObject(postData);
-	// 	}
-	// }
+	public boolean current() {
+		return context.connectionGeneration() == generation && context.deviceSession() == session
+				&& !context.isFinishing() && !context.isDestroyed();
+	}
 
 	@Override
-	protected void onPreExecute()
-	{
-		super.onPreExecute();
-
-		if ((context.isPerformingRequest || context.lastReadStatus == 1) && !inBackground)
-		{
-			if (context.lastReadStatus != 1)
-			{
-				Toast toast = context.makeToast(context, R.string.str_another_request_already_performing, R.drawable.ic_icon_wait, Toast.LENGTH_LONG);
-				toast.show();
-			}
-			else
-			{
-				context.displayResult(context.getString(R.string.str_operation_not_permitted));
-			}
-
-			context.refreshConnectButton();
-
-			cancel(true);
-
-			return;
-		}
-
-		if (context.isFinishing())
-		{
+	protected void onPreExecute() {
+		if (!current()) {
 			cancel(true);
 			return;
 		}
-
+		// Busy is a device state. Status reads must be able to detect recovery.
+		if (!inBackground && context.isPerformingRequest) {
+			context.makeToast(context, R.string.str_another_request_already_performing,
+					R.drawable.ic_icon_wait, Toast.LENGTH_LONG).show();
+			cancel(true);
+			return;
+		}
 		if (!inBackground) {
+			started = true;
 			context.isPerformingRequest = true;
+			context.refreshConnectButton();
 		}
-
-		context.refreshConnectButton();
-
-		// create a progress dialog to show the user what is happening
 		if (showProgress) {
 			progressDialog = new ProgressDialog(new ContextThemeWrapper(context, R.style.ProgressDialogStyle));
-			// progressDialog.setTitle("PU850 request to ESP");
 			progressDialog.setMessage(context.getString(R.string.str_performing_request));
 			progressDialog.setCancelable(true);
 			progressDialog.setIndeterminate(true);
-			progressDialog.setOnCancelListener(new DialogInterface.OnCancelListener()
-			{
-				@Override
-				public void onCancel(DialogInterface dialog)
-				{
-					// cancel AsyncTask
-					HttpRequest.this.cancel(true);
-				}
-			});
-
-			/*
-			progressDialog.setButton(DialogInterface.BUTTON_NEGATIVE, ctx.getString(R.string.Cancel), new DialogInterface.OnClickListener() {
-				@Override
-				public void onClick(DialogInterface dialog, int which) {
-					progressDialog.cancel();
-				}
-			});
-			*/
-
+			progressDialog.setOnCancelListener(dialog -> cancel(true));
 			progressDialog.getWindow().setBackgroundDrawable(context.getResources().getDrawable(R.drawable.rounded_dialog));
-
 			progressDialog.show();
 		}
 	}
 
-	// This is a function that we are overriding from AsyncTask.
-	// It takes Strings as parameters because that is what is defined for the parameters of the async task
 	@Override
 	protected String doInBackground(String... params) {
-
-		if (isCancelled()) return null;
-
-		Log.v(TAG, params[0]);
-
-		apiUrl = params[0];
-
+		if (isCancelled() || !current()) return null;
+		HttpURLConnection connection = null;
 		try {
-
-			String METHOD = "GET";
-
 			URL url = new URL(params[0]);
+			path = url.getPath();
+			String method = params.length > 1 && !params[1].isEmpty() ? params[1] : "GET";
 
-			if (params.length > 1 && !params[1].isEmpty()) METHOD = params[1];
-
-			// Proxy proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("192.168.1.30", 8888));
-
-			// Create the urlConnection
-			urlConnection = (HttpURLConnection) url.openConnection(/*proxy*/);
-
-			urlConnection.setConnectTimeout(10 * 1000);
-			urlConnection.setReadTimeout(10 * 1000);
-			urlConnection.setInstanceFollowRedirects(true);
-
-			urlConnection.setRequestMethod(METHOD);
-			// urlConnection.setDoInput(true);
-			// urlConnection.setDoOutput(true); // to make POST request
-
-			// urlConnection.setRequestProperty("Content-Type", "application/json");
-			// urlConnection.addRequestProperty("Accept", "application/json");
-
-			// Credentials
-			// urlConnection.setRequestProperty("Authorization", "Basic " + Base64.encodeBase64("user123:p@ssw0rd").toString());
-
-			// Send the POST body
-			/*
-			if (this.postData != null) {
-				OutputStreamWriter writer = new OutputStreamWriter(urlConnection.getOutputStream());
-				writer.write(postData.toString());
-				writer.flush();
-				// readStream(in);
-			}
-			*/
-
-			final int statusCode = urlConnection.getResponseCode();
-
-			String responseMessage = urlConnection.getResponseMessage();
-
-			String dateHeader = urlConnection.getHeaderField("Date");
-
-			if (dateHeader != null) {
-				if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-					DateTimeFormatter formatter = DateTimeFormatter.RFC_1123_DATE_TIME;
-					ZonedDateTime zonedDateTime = ZonedDateTime.parse(dateHeader, formatter);
-					LocalDateTime localDateTime = zonedDateTime.withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
-					context.onDateTimeReceived(localDateTime, urlConnection.getHeaderField("Server"));
-				}
-			}
-
-			if (statusCode != 200)
-			{
-				context.onHttpError(statusCode, responseMessage, params[0], this);
-				// ??? getErrorStream();
+			// The separate Internet clock check must never receive the PU bearer.
+			boolean clock = "HEAD".equals(method) && "https://www.gstatic.com/".equals(params[0]);
+			if (clock) {
+				connection = (HttpURLConnection) url.openConnection();
+			} else if (session != null) {
+				connection = session.openAuthorized(url);
+			} else if (method.equals("GET") && ("/pu".equals(path) || "/lang".equals(path))) {
+				connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+			} else {
+				status = 401;
 				return null;
 			}
-
-			if (collectAsBulk)
-			{
-				InputStream inputStream = new BufferedInputStream(urlConnection.getInputStream());
-				ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-
-				int nRead;
-				byte[] data = new byte[2048];
-
-				while ((nRead = inputStream.read(data, 0, data.length)) != -1) {
-					buffer.write(data, 0, nRead);
+			connection.setConnectTimeout(10000);
+			connection.setReadTimeout(10000);
+			connection.setInstanceFollowRedirects(false);
+			connection.setUseCaches(false);
+			connection.setRequestMethod(method);
+			if (isCancelled() || !current()) return null;
+			status = connection.getResponseCode();
+			if (clock) {
+				String dateHeader = connection.getHeaderField("Date");
+				if (dateHeader != null && current() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+					ZonedDateTime date = ZonedDateTime.parse(dateHeader, DateTimeFormatter.RFC_1123_DATE_TIME);
+					LocalDateTime local = date.withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
+					context.onDateTimeReceived(local, connection.getHeaderField("Server"));
 				}
-
-				context.BulkData = buffer.toByteArray();
-
-				return buffer.toString();
+				return null;
 			}
-			else
-			{
-				// String response = convertInputStreamToString(inputStream);
-
-				BufferedReader rd = new BufferedReader(new InputStreamReader(urlConnection.getInputStream()));
-
-				final long contentLength = urlConnection.getContentLengthLong();
-
-				String line;
+			if (status != 200) {
+				responseMessage = connection.getResponseMessage();
+				return null;
+			}
+			try (InputStream input = new BufferedInputStream(connection.getInputStream())) {
+				if (collectAsBulk) {
+					ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+					byte[] data = new byte[2048];
+					int count;
+					while ((count = input.read(data)) != -1) {
+						if (isCancelled() || !current()) return null;
+						buffer.write(data, 0, count);
+					}
+					bulk = buffer.toByteArray();
+					return buffer.toString("UTF-8");
+				}
+				BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
 				StringBuilder content = new StringBuilder();
-
-				while ((line = rd.readLine()) != null) {
+				String line;
+				while ((line = reader.readLine()) != null) {
+					if (isCancelled() || !current()) return null;
 					content.append(line).append("\n");
 				}
-
 				return content.toString();
 			}
-
-		} catch (final Exception e) {
-			// ConnectException, MalformedURLException, ProtocolException, IOException
-			Log.w(TAG, context.getString(R.string.str_failure_to_perform_http_request), e);
-			e.printStackTrace();
-
-			context.onHttpError(e, this);
-
+		} catch (Exception e) {
+			failure = e;
 			return null;
+		} finally {
+			if (connection != null) connection.disconnect();
 		}
-
-		finally
-		{
-			if (urlConnection != null) {
-				urlConnection.disconnect();
-			}
-		}
-
 	}
 
-	protected void onProgressUpdate(Integer... progress)
-	{
-
-	}
-
-	protected void onPostExecute(String result)
-	{
-		// dismiss the progress dialog after receiving data from API
-		if (progressDialog != null)
-			progressDialog.dismiss();
-
+	private boolean finishRequest() {
+		if (progressDialog != null && !context.isDestroyed()) progressDialog.dismiss();
+		if (!current() || !started) return false;
 		context.isPerformingRequest = false;
-
 		context.refreshConnectButton();
+		return true;
+	}
 
-		if (isCancelled()) return;
-
-		try
-		{
-			// JSONObject jsonObject = new JSONObject(result);
-
-			context.updateResults(apiUrl, result);
-
-			/*
-			// String result = jsonObject.getString("message")
-			JSONArray jsonData = jsonObject.getJSONArray("results");
-			JSONObject jsonObject = jsonData.getJSONObject(index_no);
-			String id = jsonObject.getString("id");
-			String name = jsonObject.getString("name");
-			*/
-		}
-
-		catch (Exception e)
-		{
-			e.printStackTrace();
-
-			// Toast toast = Toast.makeText(ctx, e.getMessage(), Toast.LENGTH_LONG);
-			// ctx.setToastStyle(toast);
-			// toast.show();
+	@Override
+	protected void onPostExecute(String result) {
+		if (!finishRequest() || isCancelled()) return;
+		if (failure != null) {
+			context.onHttpError(failure, this);
+		} else if (status != 200) {
+			context.onHttpError(status, responseMessage, path, this);
+		} else {
+			if (bulk != null) context.BulkData = bulk;
+			context.updateResults(path, result);
 		}
 	}
 
-	protected void onCancelled()
-	{
-		if (progressDialog != null)
-			progressDialog.dismiss();
-
-		if (urlConnection != null)
-			urlConnection.disconnect();
-
-		context.isPerformingRequest = false;
-
-		context.refreshConnectButton();
-
-		// if (context.lastReadStatus == 1)
-		// 	return;
+	@Override
+	protected void onCancelled() {
+		finishRequest();
 	}
 }

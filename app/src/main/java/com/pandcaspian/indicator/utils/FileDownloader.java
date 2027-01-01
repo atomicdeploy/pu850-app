@@ -33,6 +33,8 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 	// private static final int TIMEOUT = 1000;
 
 	private final MainActivity context;
+	private final DeviceSession session;
+	private int status;
 	private PowerManager.WakeLock mWakeLock;
 
 	public OnFileInfoReceived onFileInfoReceived;
@@ -40,9 +42,10 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 	public OnCompleted onCompleted;
 
 	private String fileUrl;
-	private File mTargetFile;
+	private final File mTargetFile;
+	private File pending;
 
-	private boolean isCancelled = false;
+	private volatile boolean isCancelled;
 	private int lastProgress = -1;
 
 	/**
@@ -53,6 +56,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 	 */
 	public FileDownloader(MainActivity context, String fileUrl, File targetFile) {
 		this.context = context;
+		this.session = context.deviceSession();
 		this.fileUrl = fileUrl;
 		this.mTargetFile = targetFile;
 	}
@@ -82,13 +86,11 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 		try {
 			URL url = new URL(fileUrl);
 
-			// Proxy proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("192.168.1.30", 8888));
-			urlConnection = (HttpURLConnection) url.openConnection(/*proxy*/);
+			if (session == null || session != context.deviceSession()) return "Download cancelled";
+			urlConnection = session.openAuthorized(url);
 
 			urlConnection.setConnectTimeout(10000);
 			urlConnection.setReadTimeout(5000);
-
-			urlConnection.setInstanceFollowRedirects(true);
 
 			urlConnection.setRequestMethod("GET");
 
@@ -111,15 +113,15 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 			urlConnection.connect();
 
 			// expect HTTP 200 OK, so we don't mistakenly save error report instead of the file
-			if (urlConnection.getResponseCode() != HttpURLConnection.HTTP_OK)
-				return "Server returned HTTP " + urlConnection.getResponseCode() + " " + urlConnection.getResponseMessage();
+			status = urlConnection.getResponseCode();
+			if (status != HttpURLConnection.HTTP_OK) return "Server returned HTTP " + status;
 
 			final String contentDisposition = urlConnection.getHeaderField("Content-Disposition");
 
 			String fileName = URLUtil.guessFileName(String.valueOf(url), contentDisposition, null);
 
 			// try to get file name from content disposition
-			if (!contentDisposition.isEmpty()) {
+			if (contentDisposition != null && !contentDisposition.isEmpty()) {
 				String extracted = contentDisposition.replaceFirst("(?i)^.*filename=\"?([^\"]+)\"?.*$", "$1");
 				if (!extracted.isEmpty() && !extracted.equals(contentDisposition)) {
 					fileName = extracted;
@@ -132,30 +134,21 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 				fileName = URLDecoder.decode(fileName, "ISO-8859-1");
 			}
 
-			// get the file date from the last modified header
-			final String lastModified = urlConnection.getHeaderField("Last-Modified");
-
-			if (!lastModified.isEmpty()) {
-				Date lastModifiedDate = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.ENGLISH).parse(lastModified);
-			}
-
-			// get the file size from content-length header, used to calculate download percentage
-			// might be -1: server did not report the length
 			final long fileLength = urlConnection.getContentLengthLong();
-
-			if (onFileInfoReceived != null) {
-				onFileInfoReceived.onFileInfoReceived(this, fileLength, fileName);
-			}
+			final String displayName = fileName;
+			if (fileLength > 0) context.runOnUiThread(() -> {
+				if (current() && !isCancelled() && onFileInfoReceived != null)
+					onFileInfoReceived.onFileInfoReceived(this, fileLength, displayName);
+			});
 
 			// input stream to read file
 			input = new BufferedInputStream(urlConnection.getInputStream(), 1024);
 
 			// output stream to write file
-			output = new FileOutputStream(mTargetFile, false); // false = overwrite, true = append
-
-			// FileChannel ch = ((FileOutputStream) output).getChannel();
-			// ch.position(offset);
-			// ch.write(ByteBuffer.wrap(data));
+			if (session != context.deviceSession()) return "Download cancelled";
+			// Publish only a complete download for the still-active operator.
+			pending = File.createTempFile("pu850-", ".part", mTargetFile.getParentFile());
+			output = new FileOutputStream(pending);
 
 			byte[] data = new byte[1024];
 			long total = 0;
@@ -163,7 +156,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 
 			while (true) {
 				// check if cancelled requested
-				if (isCancelled() || isCancelled) {
+				if (isCancelled() || isCancelled || session != context.deviceSession()) {
 					isCancelled = true;
 					return "Download cancelled";
 				}
@@ -188,13 +181,11 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 				output.write(data, 0, count);
 			}
 
-			// flushing output
-			output.flush();
-		} catch (Exception e) {
-			Log.e("FileDownloader", e.getMessage());
-			e.printStackTrace();
-			return e.getMessage() + " by " + e.getClass().getName();
-			// onDownloadError() - e.g. file error
+			if (fileLength >= 0 && total != fileLength) return "Incomplete download";
+			output.close();
+			output = null;
+		} catch (Exception failure) {
+			return "Download failed";
 		} finally {
 
 			// closing streams
@@ -220,6 +211,7 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 	@Override
 	protected void onProgressUpdate(String... values) {
 		super.onProgressUpdate(values);
+		if (!current() || isCancelled()) return;
 
 		final int progress = Integer.parseInt(values[0]);
 
@@ -236,38 +228,41 @@ public class FileDownloader extends AsyncTask<String, String, String> {
 
 	}
 
-	/**
-	 * After completing background task
-	 */
+	private boolean current() {
+		return session != null && session == context.deviceSession()
+				&& !context.isFinishing() && !context.isDestroyed();
+	}
+
 	@Override
-	// protected void onPostExecute(Boolean result) {
 	protected void onPostExecute(String result) {
-		Log.i("FileDownloader", "Download PostExecute");
-
-		if (mWakeLock.isHeld())
-			mWakeLock.release();
-
-		if (onCompleted != null)
-			onCompleted.onCompleted(this);
-
-		if (result != null) {
-			Log.e("FileDownloader", result);
-			Toast.makeText(context, String.format("Download error: %s", result), Toast.LENGTH_LONG).show();
-			return;
+		try {
+			if (!current() || isCancelled()) return;
+			if (context.handleHttpErrorCode(status)) return;
+			if (result == null && (pending == null || !pending.renameTo(mTargetFile))) {
+				result = "Could not save download";
+			}
+			if (result != null) {
+				Toast.makeText(context, result, Toast.LENGTH_LONG).show();
+				return;
+			}
+			pending = null;
+		} finally {
+			finishDownload();
 		}
+		if (current() && onCompleted != null) onCompleted.onCompleted(this, mTargetFile);
+	}
 
-		Toast.makeText(context, "File downloaded", Toast.LENGTH_SHORT).show();
+	private void finishDownload() {
+		if (pending != null && pending.exists() && !pending.delete())
+			Log.w("FileDownloader", "Could not remove incomplete transfer");
+		if (mWakeLock != null && mWakeLock.isHeld()) mWakeLock.release();
+		if (onCompleted != null) onCompleted.onCompleted(this);
 	}
 
 	@Override
 	protected void onCancelled() {
-		if (mWakeLock.isHeld())
-			mWakeLock.release();
-
-		if (onCompleted != null)
-			onCompleted.onCompleted(this);
-
 		isCancelled = true;
+		finishDownload();
 	}
 
 	public void cancel() {

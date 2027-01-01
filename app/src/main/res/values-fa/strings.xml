@@ -83,7 +83,11 @@
     <string name="str_failure_to_perform_http_request">اجرای درخواست HTTP با خطا مواجه شد!</string>
     <string name="str_title_change_user">تغییر کاربر</string>
     <string name="str_title_login">ورود به دستگاه</string>
-    <string name="str_enter_password">لطفاً رمز عبور خود را وارد نمایید:</string>
+    <string name="str_enter_password">رمز عبور دستگاه ‎%1$s‎ را وارد کنید. این ارتباط رمزگذاری نشده است. فقط از شبکهٔ مطمئن استفاده کنید.</string>
+    <string name="str_login_format">از ۱ تا ۱۵ حرف انگلیسی، رقم یا نماد مجاز استفاده کنید.</string>
+    <string name="str_login_rejected">دستگاه رمز عبور را نپذیرفت.</string>
+    <string name="str_login_throttled">تعداد تلاش‌ها زیاد است. یک دقیقه صبر کنید و دوباره تلاش کنید.</string>
+    <string name="str_session_ended">نشست دستگاه پایان یافت. برای اتصال دوباره وارد شوید.</string>
     <string name="str_title_cancel_login">لغو عملیات</string>
     <string name="str_cancel_login">آیا مطمئن هستید که می‌خواهید عملیات ورود را لغو نمایید؟\n\nرمز عبور وارد شده ذخیره نخواهد شد.</string>
     <string name="str_title_cancel_download">لغو دریافت</string>
